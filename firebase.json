@@ -1,7 +1,3 @@
 {
-  "hosting": {
-    "public": ".",
-    "ignore": ["firebase.json", "firestore.rules", "README.md", "app.jsx", "**/.*", "**/node_modules/**", "*.bat"]
-  },
   "firestore": { "rules": "firestore.rules" }
 }

@@ -1,23 +1,27 @@
 # 학급 대시보드 (Firebase 버전)
 
 선생님마다 **자기 Firebase 프로젝트**에 올려서 쓰는 학급 대시보드입니다.
-서버 코드는 없고, 정적 파일(Firebase Hosting) + 구글 로그인(Auth) + 데이터 저장(Firestore)만 씁니다. 모두 무료(Spark) 요금제 범위입니다.
+**Firebase App Hosting**(GitHub 저장소를 자동 배포) + **Authentication**(구글 로그인) + **Firestore**(데이터 저장)를 씁니다.
+
+> App Hosting과 Firestore 사용에는 프로젝트를 **Blaze(종량제) 요금제**로 올려야 합니다. 학급 하나 규모는 무료 사용량 안에 들어가지만 결제 수단 등록은 필요해요. `apphosting.yaml` 에서 인스턴스를 최대 1개로 제한해 두었습니다.
 
 ## 내 Firebase에 올리는 순서
 
-1. [Firebase 콘솔](https://console.firebase.google.com)에서 **프로젝트 추가**.
-2. **빌드 → Authentication → 시작하기 → Google** 사용 설정.
-3. **빌드 → Firestore Database → 데이터베이스 만들기** (프로덕션 모드, 서울 리전 `asia-northeast3` 권장).
-4. **프로젝트 설정 → 내 앱 → 웹 앱(`</>`) 추가** → 나오는 `firebaseConfig` 값을 `firebase-config.js`에 붙여 넣기.
-5. `firestore.rules` 의 `YOUR_EMAIL@gmail.com` 두 곳을 **내 구글 이메일**로 바꾸기. (이 이메일만 학급 데이터를 읽고 쓸 수 있습니다.)
-6. 터미널에서:
+1. 이 저장소를 **내 GitHub로 포크(또는 복사)** 합니다.
+2. [Firebase 콘솔](https://console.firebase.google.com)에서 **프로젝트 추가** → Blaze 요금제로 업그레이드.
+3. **빌드 → Authentication → 시작하기 → Google** 사용 설정.
+4. **빌드 → Firestore Database → 데이터베이스 만들기** (프로덕션 모드, 서울 리전 `asia-northeast3` 권장).
+5. **빌드 → App Hosting → 시작하기** → GitHub 계정 연결 → 내 저장소·`main` 브랜치 선택 → 백엔드 만들기. (처음 만들 때 웹 앱이 자동으로 연결되고, `firebase-config.js` 값은 서버가 알아서 채워 줍니다. 직접 붙여 넣을 필요 없음.)
+6. `firestore.rules` 의 `YOUR_EMAIL@gmail.com` 두 곳을 **내 구글 이메일**로 바꿔 커밋하고, 터미널에서 규칙을 배포합니다. (이 이메일만 학급 데이터를 읽고 쓸 수 있어요.)
    ```
    npm i -g firebase-tools
    firebase login
-   firebase use --add        # 내 프로젝트 선택
-   firebase deploy           # Hosting + Firestore 규칙 배포
+   firebase deploy --only firestore:rules --project 내프로젝트ID
    ```
-7. 배포된 주소(`https://프로젝트ID.web.app`)에 접속 → 구글 로그인 → 학교·교사 이름 입력.
+7. App Hosting이 만들어 준 주소(`https://….hosted.app`)에 접속 → 구글 로그인 → 학교·교사 이름 입력.
+   로그인이 막히면 **Authentication → 설정 → 승인된 도메인**에 그 주소를 추가하세요.
+
+이후에는 GitHub `main`에 푸시할 때마다 자동으로 다시 배포됩니다.
 
 ## 사용
 
@@ -30,14 +34,15 @@
 
 - Gemini·Google API 키는 내 Firestore(`db/settings`)에 저장되며, 보안 규칙상 내 계정만 읽을 수 있습니다.
 - 데이터 항목(학생, 출결 등) 하나가 Firestore 문서 하나(최대 1MB)입니다. 학급 하나 규모에는 충분합니다.
-- 로그인 팝업은 `https://` 배포 주소나 `localhost` 에서만 동작합니다. 파일을 더블클릭해서(`file://`) 열면 로그인할 수 없습니다.
+- 로그인 팝업은 `https://` 배포 주소나 `localhost` 에서만 동작합니다. 내 컴퓨터에서 시험하려면 `node server.js` 후 `http://localhost:8080` (이때는 `firebase-config.js` 에 설정값을 직접 붙여 넣어야 합니다). 파일을 더블클릭해서(`file://`) 열면 로그인할 수 없습니다.
 
 ## 파일 구성
 
+- `server.js`, `package.json`, `apphosting.yaml` — App Hosting 이 실행하는 작은 정적 파일 서버와 설정
 - `index.html` — 진입점 (React·엑셀·Firebase SDK를 CDN에서 불러옴)
-- `firebase-config.js` — 내 Firebase 설정값 (직접 채우는 파일)
+- `firebase-config.js` — 로컬 시험용 설정값 자리 (배포 환경에서는 서버가 자동으로 대신 내줌)
 - `firebase.js` — 로그인 + Firestore 읽기/쓰기
-- `firestore.rules` — 보안 규칙, `firebase.json` — 배포 설정
+- `firestore.rules` — 보안 규칙, `firebase.json` — 규칙 배포 설정
 - `local.js` — NEIS(급식·학사일정·학교 검색), Gemini, 엑셀, 날짜 등 유틸
 - `student-snapshot.js` — 학생 화면에 공개할 항목만 고르는 함수
 - `app.jsx` — 화면/로직 원본, `app.js` — 그것을 미리 컴파일한 결과(브라우저가 실제로 읽음)

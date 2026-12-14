@@ -1,0 +1,7 @@
+{
+  "name": "class-dashboard",
+  "private": true,
+  "description": "학급 대시보드. 정적 파일을 내주는 작은 Node 서버 (Firebase App Hosting)",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=20" }
+}

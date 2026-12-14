@@ -1,0 +1,4 @@
+# Firebase App Hosting 설정. 무료로 쓰려면 인스턴스를 0개까지 줄여 둠 (접속이 없을 때는 꺼짐)
+runConfig:
+  minInstances: 0
+  maxInstances: 1
