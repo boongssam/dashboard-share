@@ -32,7 +32,7 @@
   window.Cloud = {
     configured: true,
     onUser: (cb) => auth.onAuthStateChanged(cb),
-    signIn: () => auth.signInWithPopup(new firebase.auth.GoogleAuthProvider()),
+    signIn: () => auth.signInWithPopup(new firebase.auth.GoogleAuthProvider().setCustomParameters({ prompt: 'select_account' })), // 항상 계정 선택 창을 띄움
     signOut: () => auth.signOut(),
     async loadDb() {
       // 처음 로그인한 계정을 주인으로 등록, 다른 계정이면 거절 (firestore.rules 의 isOwner 와 짝)

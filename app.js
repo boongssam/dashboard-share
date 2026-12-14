@@ -594,23 +594,26 @@ function AppProvider({
       }
       setIsDbLoading(true);
       try {
-        const db = await window.Cloud.loadDb();
+        const db = await Promise.race([window.Cloud.loadDb(), new Promise((_, rej) => setTimeout(() => rej(Object.assign(new Error('timeout'), {
+          code: 'timeout'
+        })), 15000))]);
         setUserEmail(user.email || '');
         loadFromDb(db);
         setAuthStatus('connected');
       } catch (e) {
         console.error('데이터를 불러오지 못했어요:', e);
-        setAuthError(e.code === 'permission-denied' ? '이 사이트는 다른 계정이 이미 주인으로 등록돼 있어요. 처음 로그인했던 계정으로 로그인해 주세요.' : e.message);
+        setAuthError(e.message === 'not-owner' ? '이 사이트는 다른 계정이 이미 주인으로 등록돼 있어요. 처음 로그인했던 계정으로 로그인해 주세요.' : e.code === 'permission-denied' ? '권한이 없어요. 보안 규칙을 배포했는지(firebase deploy --only firestore:rules) 확인해 주세요.' : `Firestore에 연결하지 못했어요 (${e.code || e.message}). 콘솔에서 Firestore 데이터베이스를 만들었는지 확인해 주세요.`);
         setAuthStatus('error');
         setIsDbLoading(false);
       }
     });
   }, [loadFromDb]);
   const signIn = async () => {
+    setAuthError('');
     try {
       await window.Cloud.signIn();
     } catch (e) {
-      if (e.code !== 'auth/popup-closed-by-user') showToast(`로그인하지 못했어요: ${e.message}`, 'error');
+      if (e.code !== 'auth/popup-closed-by-user') setAuthError(`로그인하지 못했어요 (${e.code || e.message})`);
     }
   };
   const signOut = async () => {
@@ -981,7 +984,13 @@ function LoginGate({
   }, "\uB2E4\uB978 \uACC4\uC815\uC73C\uB85C \uB85C\uADF8\uC778")) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("h2", null, "\uD559\uAE09 \uB300\uC2DC\uBCF4\uB4DC"), /*#__PURE__*/React.createElement("p", null, "\uC120\uC0DD\uB2D8 \uAD6C\uAE00 \uACC4\uC815\uC73C\uB85C \uB85C\uADF8\uC778\uD558\uC138\uC694. \uD559\uAE09 \uB370\uC774\uD130\uB294 \uB0B4 Firebase\uC5D0\uB9CC \uC800\uC7A5\uB3FC\uC694."), /*#__PURE__*/React.createElement("button", {
     className: "btn btn-primary btn-lg",
     onClick: onSignIn
-  }, "\uAD6C\uAE00\uB85C \uB85C\uADF8\uC778"))));
+  }, "\uAD6C\uAE00\uB85C \uB85C\uADF8\uC778"), error && /*#__PURE__*/React.createElement("p", {
+    role: "alert",
+    style: {
+      color: '#c00',
+      fontSize: '0.85rem'
+    }
+  }, error))));
 }
 
 /* ===================================================================
