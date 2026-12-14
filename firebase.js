@@ -35,6 +35,11 @@
     signIn: () => auth.signInWithPopup(new firebase.auth.GoogleAuthProvider()),
     signOut: () => auth.signOut(),
     async loadDb() {
+      // 처음 로그인한 계정을 주인으로 등록, 다른 계정이면 거절 (firestore.rules 의 isOwner 와 짝)
+      const ownerRef = fs.doc('config/owner'), uid = auth.currentUser.uid;
+      const owner = await ownerRef.get();
+      if (!owner.exists) await ownerRef.set({ uid, email: auth.currentUser.email || '' });
+      else if (owner.data().uid !== uid) throw Object.assign(new Error('not-owner'), { code: 'permission-denied' });
       const snap = await dbCol.get();
       const out = { ...DEFAULT_DB };
       snap.forEach(d => { try { out[d.id] = JSON.parse(d.data().json); lastSaved[d.id] = d.data().json; } catch (e) { console.error('데이터를 읽지 못함:', d.id, e); } });

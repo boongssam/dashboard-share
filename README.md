@@ -12,13 +12,13 @@
 3. **빌드 → Authentication → 시작하기 → Google** 사용 설정.
 4. **빌드 → Firestore Database → 데이터베이스 만들기** (프로덕션 모드, 서울 리전 `asia-northeast3` 권장).
 5. **빌드 → App Hosting → 시작하기** → GitHub 계정 연결 → 내 저장소·`main` 브랜치 선택 → 백엔드 만들기. (처음 만들 때 웹 앱이 자동으로 연결되고, `firebase-config.js` 값은 서버가 알아서 채워 줍니다. 직접 붙여 넣을 필요 없음.)
-6. `firestore.rules` 의 `YOUR_EMAIL@gmail.com` 두 곳을 **내 구글 이메일**로 바꿔 커밋하고, 터미널에서 규칙을 배포합니다. (이 이메일만 학급 데이터를 읽고 쓸 수 있어요.)
+6. 터미널에서 보안 규칙을 배포합니다. (이메일을 고칠 필요 없음 — **처음 로그인한 계정이 주인**으로 등록되고, 그 계정만 학급 데이터를 읽고 쓸 수 있어요.)
    ```
    npm i -g firebase-tools
    firebase login
    firebase deploy --only firestore:rules --project 내프로젝트ID
    ```
-7. App Hosting이 만들어 준 주소(`https://….hosted.app`)에 접속 → 구글 로그인 → 학교·교사 이름 입력.
+7. App Hosting이 만들어 준 주소(`https://….hosted.app`)에 접속 → **바로 본인이 먼저** 구글 로그인(처음 로그인한 계정이 주인이 됩니다) → 학교·교사 이름 입력.
    로그인이 막히면 **Authentication → 설정 → 승인된 도메인**에 그 주소를 추가하세요.
 
 이후에는 GitHub `main`에 푸시할 때마다 자동으로 다시 배포됩니다.

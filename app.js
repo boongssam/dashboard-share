@@ -600,7 +600,7 @@ function AppProvider({
         setAuthStatus('connected');
       } catch (e) {
         console.error('데이터를 불러오지 못했어요:', e);
-        setAuthError(e.code === 'permission-denied' ? '이 계정은 데이터를 볼 수 없어요. firestore.rules 의 이메일을 확인해 주세요.' : e.message);
+        setAuthError(e.code === 'permission-denied' ? '이 사이트는 다른 계정이 이미 주인으로 등록돼 있어요. 처음 로그인했던 계정으로 로그인해 주세요.' : e.message);
         setAuthStatus('error');
         setIsDbLoading(false);
       }
