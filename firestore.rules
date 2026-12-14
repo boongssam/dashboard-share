@@ -17,6 +17,11 @@ service cloud.firestore {
       allow create: if request.auth != null && request.resource.data.emails == [request.auth.token.email.lower()];
       allow update: if isTeacher() && request.auth.token.email.lower() in request.resource.data.emails;
     }
+    // 로그인한 계정 기록: 본인이 자기 기록만 남기고, 선생님이 목록을 봄 (설정에서 교사/학생 역할 지정)
+    match /users/{uid} {
+      allow write: if request.auth != null && request.auth.uid == uid && request.resource.data.email == email();
+      allow read: if isTeacher() || (request.auth != null && request.auth.uid == uid);
+    }
     match /students/{em} {
       allow get: if request.auth != null && (em == email() || isTeacher());
       allow list, write: if isTeacher();

@@ -9,6 +9,7 @@
       configured: true,
       onUser: (cb) => { cb({ email: 'mock@example.com' }); return () => {}; },
       signIn: async () => {}, signOut: async () => {},
+      listUsers: async () => [],
       getTeachers: async () => ['mock@example.com'], setTeachers: async () => {},
       listStudents: async () => [], setStudentEmail: async () => {},
       myStudent: async () => ({ studentId: '1', name: '강민준', number: 1 }), myVotes: async () => ({}),
@@ -36,7 +37,12 @@
 
   window.Cloud = {
     configured: true,
-    onUser: (cb) => auth.onAuthStateChanged(cb),
+    // 로그인할 때마다 계정을 기록해 둠 → 선생님이 설정에서 '가입한 계정' 목록으로 보고 역할을 지정
+    onUser: (cb) => auth.onAuthStateChanged((u) => {
+      if (u) fs.doc('users/' + u.uid).set({ email: (u.email || '').toLowerCase(), name: u.displayName || '', at: Date.now() }).catch(() => {});
+      cb(u);
+    }),
+    async listUsers() { return (await fs.collection('users').get()).docs.map(d => d.data()).sort((a, b) => b.at - a.at); },
     signIn: () => auth.signInWithPopup(new firebase.auth.GoogleAuthProvider().setCustomParameters({ prompt: 'select_account' })), // 항상 계정 선택 창을 띄움
     signOut: () => auth.signOut(),
     async loadDb() {

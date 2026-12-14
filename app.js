@@ -1589,29 +1589,35 @@ function AdminSettingsModal({
   useEffect(() => {
     window.Cloud.listStudents().then(l => setAccts(Object.fromEntries(l.map(s => [s.studentId, s.email])))).catch(() => {});
   }, []);
-  const saveAcct = async s => {
-    const em = (accts[s.id] || '').trim().toLowerCase();
-    if (em && !/^\S+@\S+\.\S+$/.test(em)) {
-      showToast('이메일 형식을 확인해 주세요.', 'error');
-      return;
-    }
-    try {
-      await window.Cloud.setStudentEmail({
-        studentId: String(s.id),
-        name: s.name,
-        number: s.number
-      }, em);
-    } catch {
-      showToast('저장하지 못했어요.', 'error');
-    }
-  };
+  const [users, setUsers] = useState([]); // 로그인한 적 있는 계정
   useEffect(() => {
-    window.Cloud.getTeachers().then(setTeachers).catch(() => {});
+    window.Cloud.listUsers().then(setUsers).catch(() => {});
   }, []);
-  const saveTeachers = async list => {
+  const roleOf = em => {
+    if (teachers.includes(em)) return 'teacher';
+    const sid = Object.keys(accts).find(k => accts[k] === em);
+    return sid ? 'stu:' + sid : 'none';
+  };
+  const stuInfo = sid => {
+    const s = state.students.find(x => String(x.id) === sid);
+    return s && {
+      studentId: sid,
+      name: s.name,
+      number: s.number
+    };
+  };
+  const setRole = async (em, v) => {
+    const cur = roleOf(em);
+    if (v === cur) return;
     try {
-      await window.Cloud.setTeachers(list);
-      setTeachers(list);
+      if (cur === 'teacher') await window.Cloud.setTeachers(teachers.filter(x => x !== em));
+      if (cur.startsWith('stu:')) await window.Cloud.setStudentEmail(stuInfo(cur.slice(4)) || {
+        studentId: cur.slice(4)
+      }, '');
+      if (v === 'teacher') await window.Cloud.setTeachers([...teachers.filter(x => x !== em), em]);
+      if (v.startsWith('stu:')) await window.Cloud.setStudentEmail(stuInfo(v.slice(4)), em);
+      setTeachers(await window.Cloud.getTeachers());
+      setAccts(Object.fromEntries((await window.Cloud.listStudents()).map(s => [s.studentId, s.email])));
     } catch {
       showToast('저장하지 못했어요.', 'error');
     }
@@ -1693,27 +1699,29 @@ function AdminSettingsModal({
     onClick: addTeacher
   }, "\uCD94\uAC00")), /*#__PURE__*/React.createElement("small", {
     className: "settings-help-text"
-  }, "\uC5EC\uAE30\uC5D0 \uB123\uC740 \uACC4\uC815\uC774 \uB85C\uADF8\uC778\uD558\uBA74 \uAC19\uC740 \uD559\uAE09 \uB370\uC774\uD130\uB97C \uD568\uAED8 \uBCF4\uACE0 \uACE0\uCE60 \uC218 \uC788\uC5B4\uC694."), /*#__PURE__*/React.createElement("details", {
+  }, "\uC5EC\uAE30\uC5D0 \uB123\uC740 \uACC4\uC815\uC774 \uB85C\uADF8\uC778\uD558\uBA74 \uAC19\uC740 \uD559\uAE09 \uB370\uC774\uD130\uB97C \uD568\uAED8 \uBCF4\uACE0 \uACE0\uCE60 \uC218 \uC788\uC5B4\uC694."), /*#__PURE__*/React.createElement("label", {
     style: {
       marginTop: '10px'
     }
-  }, /*#__PURE__*/React.createElement("summary", null, "\uD83C\uDF92 \uD559\uC0DD \uACC4\uC815 (\uD559\uC0DD \uD654\uBA74\uC5D0\uC11C \uD65C\uB3D9 \uC644\uB8CC\xB7\uD22C\uD45C\uC6A9)"), state.students.map(s => /*#__PURE__*/React.createElement("div", {
-    key: s.id,
-    className: "share-link"
-  }, /*#__PURE__*/React.createElement("code", null, s.number, "\uBC88 ", s.name), /*#__PURE__*/React.createElement("input", {
-    type: "email",
-    "aria-label": `${s.name} 구글 이메일`,
-    className: "settings-form-input",
-    placeholder: "\uD559\uC0DD \uAD6C\uAE00 \uC774\uBA54\uC77C",
-    value: accts[s.id] || '',
-    onChange: e => setAccts(m => ({
-      ...m,
-      [s.id]: e.target.value
-    })),
-    onBlur: () => saveAcct(s)
-  }))), /*#__PURE__*/React.createElement("small", {
+  }, "\uD83E\uDDD1\u200D\uD83C\uDF93 \uAC00\uC785\uD55C \uACC4\uC815 (\uB85C\uADF8\uC778\uD55C \uC801 \uC788\uB294 \uACC4\uC815\uC5D0 \uC5ED\uD560 \uC9C0\uC815)"), users.length === 0 && /*#__PURE__*/React.createElement("small", {
     className: "settings-help-text"
-  }, "\uCE78\uC744 \uBE44\uC6B0\uBA74 \uB4F1\uB85D\uC774 \uD480\uB824\uC694. \uC774\uBA54\uC77C \uC785\uB825 \uD6C4 \uCE78 \uBC16\uC744 \uB204\uB974\uBA74 \uC800\uC7A5\uB3FC\uC694.")), /*#__PURE__*/React.createElement("input", {
+  }, "\uC544\uC9C1 \uB85C\uADF8\uC778\uD55C \uACC4\uC815\uC774 \uC5C6\uC5B4\uC694. \uD559\uC0DD\uC774 \uD559\uC0DD \uD654\uBA74 \u2192 \uD65C\uB3D9 \uD0ED\uC5D0\uC11C \uD55C \uBC88 \uB85C\uADF8\uC778\uD558\uBA74 \uC5EC\uAE30\uC5D0 \uB098\uD0C0\uB098\uC694."), users.map(u => /*#__PURE__*/React.createElement("div", {
+    key: u.email,
+    className: "share-link"
+  }, /*#__PURE__*/React.createElement("code", null, u.name ? `${u.name} (${u.email})` : u.email), /*#__PURE__*/React.createElement("select", {
+    "aria-label": `${u.email} 역할`,
+    className: "settings-form-input",
+    value: roleOf(u.email),
+    disabled: u.email === (userEmail || '').toLowerCase(),
+    onChange: e => setRole(u.email, e.target.value)
+  }, /*#__PURE__*/React.createElement("option", {
+    value: "none"
+  }, "\uC5ED\uD560 \uC5C6\uC74C"), /*#__PURE__*/React.createElement("option", {
+    value: "teacher"
+  }, "\uAD50\uC0AC"), state.students.map(s => /*#__PURE__*/React.createElement("option", {
+    key: s.id,
+    value: 'stu:' + s.id
+  }, "\uD559\uC0DD ", s.number, "\uBC88 ", s.name))))), /*#__PURE__*/React.createElement("input", {
     type: "file",
     accept: ".json,application/json",
     "aria-label": "db.json \uAC00\uC838\uC624\uAE30",
@@ -2152,7 +2160,9 @@ function Layout({
     state,
     login,
     logout,
-    updateSettings
+    updateSettings,
+    signOut,
+    userEmail
   } = useApp();
   const {
     isAdmin,
@@ -2341,7 +2351,12 @@ function Layout({
     onClick: () => {
       if (!isAdmin) setShowPinModal(true);
     }
-  }, "\uC120\uC0DD\uB2D8")), isAdmin && /*#__PURE__*/React.createElement("button", {
+  }, "\uC120\uC0DD\uB2D8")), /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    className: "chip-btn",
+    title: userEmail,
+    onClick: signOut
+  }, "\uB85C\uADF8\uC544\uC6C3"), isAdmin && /*#__PURE__*/React.createElement("button", {
     type: "button",
     className: "round-btn",
     "aria-label": "\uC124\uC815",

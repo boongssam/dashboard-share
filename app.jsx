@@ -653,13 +653,26 @@ function AdminSettingsModal({ onClose, onEditSchool }) {
   const [newEmail, setNewEmail] = useState('');
   const [accts, setAccts] = useState({}); // 학생 id → 계정 이메일
   useEffect(() => { window.Cloud.listStudents().then(l => setAccts(Object.fromEntries(l.map(s => [s.studentId, s.email])))).catch(() => {}); }, []);
-  const saveAcct = async (s) => {
-    const em = (accts[s.id] || '').trim().toLowerCase();
-    if (em && !/^\S+@\S+\.\S+$/.test(em)) { showToast('이메일 형식을 확인해 주세요.', 'error'); return; }
-    try { await window.Cloud.setStudentEmail({ studentId: String(s.id), name: s.name, number: s.number }, em); } catch { showToast('저장하지 못했어요.', 'error'); }
+  const [users, setUsers] = useState([]); // 로그인한 적 있는 계정
+  useEffect(() => { window.Cloud.listUsers().then(setUsers).catch(() => {}); }, []);
+  const roleOf = (em) => {
+    if (teachers.includes(em)) return 'teacher';
+    const sid = Object.keys(accts).find(k => accts[k] === em);
+    return sid ? 'stu:' + sid : 'none';
   };
-  useEffect(() => { window.Cloud.getTeachers().then(setTeachers).catch(() => {}); }, []);
-  const saveTeachers = async (list) => { try { await window.Cloud.setTeachers(list); setTeachers(list); } catch { showToast('저장하지 못했어요.', 'error'); } };
+  const stuInfo = (sid) => { const s = state.students.find(x => String(x.id) === sid); return s && { studentId: sid, name: s.name, number: s.number }; };
+  const setRole = async (em, v) => {
+    const cur = roleOf(em);
+    if (v === cur) return;
+    try {
+      if (cur === 'teacher') await window.Cloud.setTeachers(teachers.filter(x => x !== em));
+      if (cur.startsWith('stu:')) await window.Cloud.setStudentEmail(stuInfo(cur.slice(4)) || { studentId: cur.slice(4) }, '');
+      if (v === 'teacher') await window.Cloud.setTeachers([...teachers.filter(x => x !== em), em]);
+      if (v.startsWith('stu:')) await window.Cloud.setStudentEmail(stuInfo(v.slice(4)), em);
+      setTeachers(await window.Cloud.getTeachers());
+      setAccts(Object.fromEntries((await window.Cloud.listStudents()).map(s => [s.studentId, s.email])));
+    } catch { showToast('저장하지 못했어요.', 'error'); }
+  };
   const addTeacher = () => {
     const e = newEmail.trim().toLowerCase();
     if (!/^\S+@\S+\.\S+$/.test(e)) { showToast('이메일 형식을 확인해 주세요.', 'error'); return; }
@@ -688,11 +701,17 @@ function AdminSettingsModal({ onClose, onEditSchool }) {
             {teachers.map(t => <div key={t} className="share-link"><code>{t}</code>{t !== (userEmail || '').toLowerCase() && <button type="button" className="chip-btn" onClick={() => saveTeachers(teachers.filter(x => x !== t))}>삭제</button>}</div>)}
             <div className="share-link"><input type="email" aria-label="추가할 선생님 이메일" className="settings-form-input" placeholder="선생님 구글 이메일" value={newEmail} onChange={e => setNewEmail(e.target.value)} onKeyDown={e => e.key === 'Enter' && addTeacher()} /><button type="button" className="chip-btn" onClick={addTeacher}>추가</button></div>
             <small className="settings-help-text">여기에 넣은 계정이 로그인하면 같은 학급 데이터를 함께 보고 고칠 수 있어요.</small>
-            <details style={{ marginTop: '10px' }}>
-              <summary>🎒 학생 계정 (학생 화면에서 활동 완료·투표용)</summary>
-              {state.students.map(s => <div key={s.id} className="share-link"><code>{s.number}번 {s.name}</code><input type="email" aria-label={`${s.name} 구글 이메일`} className="settings-form-input" placeholder="학생 구글 이메일" value={accts[s.id] || ''} onChange={e => setAccts(m => ({ ...m, [s.id]: e.target.value }))} onBlur={() => saveAcct(s)} /></div>)}
-              <small className="settings-help-text">칸을 비우면 등록이 풀려요. 이메일 입력 후 칸 밖을 누르면 저장돼요.</small>
-            </details>
+            <label style={{ marginTop: '10px' }}>🧑‍🎓 가입한 계정 (로그인한 적 있는 계정에 역할 지정)</label>
+            {users.length === 0 && <small className="settings-help-text">아직 로그인한 계정이 없어요. 학생이 학생 화면 → 활동 탭에서 한 번 로그인하면 여기에 나타나요.</small>}
+            {users.map(u => (
+              <div key={u.email} className="share-link"><code>{u.name ? `${u.name} (${u.email})` : u.email}</code>
+                <select aria-label={`${u.email} 역할`} className="settings-form-input" value={roleOf(u.email)} disabled={u.email === (userEmail || '').toLowerCase()} onChange={e => setRole(u.email, e.target.value)}>
+                  <option value="none">역할 없음</option>
+                  <option value="teacher">교사</option>
+                  {state.students.map(s => <option key={s.id} value={'stu:' + s.id}>학생 {s.number}번 {s.name}</option>)}
+                </select>
+              </div>
+            ))}
             <input type="file" accept=".json,application/json" aria-label="db.json 가져오기" style={{ marginTop: '6px' }} onChange={e => { const f = e.target.files[0]; if (f) { importDbJson(f); onClose(); } }} />
           </div>
           <div className="settings-form-group">
@@ -881,7 +900,7 @@ function Layout({ pathname, children }) {
   const [showSettings, setShowSettings] = useState(false);
   const [showPinModal, setShowPinModal] = useState(false);
   const [passwordInput, setPasswordInput] = useState('');
-  const { state, login, logout, updateSettings } = useApp();
+  const { state, login, logout, updateSettings, signOut, userEmail } = useApp();
   const { isAdmin, settings } = state;
   const schoolLabel = classLabel(settings);
   const [skipSetup, setSkipSetup] = useState(false);
@@ -983,6 +1002,7 @@ function Layout({ pathname, children }) {
                 <button type="button" aria-pressed={!isAdmin} onClick={() => { if (isAdmin) logout(); }}>학생 화면</button>
                 <button type="button" aria-pressed={isAdmin} onClick={() => { if (!isAdmin) setShowPinModal(true); }}>선생님</button>
               </div>
+              <button type="button" className="chip-btn" title={userEmail} onClick={signOut}>로그아웃</button>
               {isAdmin && <button type="button" className="round-btn" aria-label="설정" onClick={() => setShowSettings(true)}><Icon name="gear" /></button>}
             </div>
           </div>
