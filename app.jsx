@@ -108,9 +108,6 @@ function reducer(state, action) {
     case 'ADD_POLL': return { ...state, polls: [...state.polls, action.payload] };
     case 'DELETE_POLL': return { ...state, polls: state.polls.filter(p => p.id !== action.payload) };
     case 'SET_POLLS': return { ...state, polls: action.payload };
-    case 'ADD_STUDENT_VOTE': // 학생이 보낸 표: 계정(uid)당 한 번만 셈
-      return { ...state, polls: state.polls.map(p => String(p.id) !== String(action.payload.pollId) || (p.voters || []).includes(action.payload.uid) || !(action.payload.option >= 0 && action.payload.option < p.options.length) ? p
-        : { ...p, votes: p.options.map((_, i) => ((p.votes || [])[i] || 0) + (i === action.payload.option ? 1 : 0)), voters: [...(p.voters || []), action.payload.uid] }) };
     case 'VOTE_POLL': return { ...state, polls: state.polls.map(p => p.id === action.payload.pollId ? { ...p, votes: action.payload.newVotes } : p) };
     case 'ADD_TOAST': return { ...state, toasts: [...state.toasts, action.payload] };
     case 'REMOVE_TOAST': return { ...state, toasts: state.toasts.filter(t => t.id !== action.payload) };
@@ -218,7 +215,7 @@ function AppProvider({ children }) {
         setAuthStatus('connected');
       } catch (e) {
         console.error('데이터를 불러오지 못했어요:', e);
-        setAuthError(e.code === 'permission-denied' ? '이 계정은 선생님으로 등록돼 있지 않아요. 등록된 선생님께 설정(⚙️)에서 이 이메일을 추가해 달라고 하세요. (처음 설정하는 중이라면 보안 규칙을 배포했는지도 확인: firebase deploy --only firestore:rules)'
+        setAuthError(e.code === 'permission-denied' ? '이 계정은 선생님 계정이 아니에요. firestore.rules 에 적은 이메일과 같은 구글 계정으로 로그인해 주세요. (규칙을 게시했는지도 확인해 주세요)'
           : `Firestore에 연결하지 못했어요 (${e.code || e.message}). 콘솔에서 Firestore 데이터베이스를 만들었는지 확인해 주세요.`);
         setAuthStatus('error');
         setIsDbLoading(false);
@@ -243,28 +240,6 @@ function AppProvider({ children }) {
       showToast('db.json을 가져왔어요. 잠시 뒤 자동으로 저장돼요.', 'success');
     } catch { showToast('db.json을 읽지 못했어요. 파일을 확인해 주세요.', 'error'); }
   };
-
-  // 학생 계정이 보낸 '활동 완료'·투표를 15초마다 가져와 반영 (활동 완료는 반영 후 지움)
-  useEffect(() => {
-    if (isDbLoading || authStatus !== 'connected') return;
-    let alive = true, busy = false;
-    const pull = async () => {
-      if (busy) return; busy = true;
-      try {
-        const { checks, votes } = await window.Cloud.pullInputs();
-        if (!alive) return;
-        const byActivity = {};
-        checks.forEach(c => { (byActivity[c.activityId] = byActivity[c.activityId] || {})[c.studentId] = { timestamp: new Date(c.at).toISOString(), by: 'student' }; });
-        Object.entries(byActivity).forEach(([id, submissions]) => dispatch({ type: 'UPDATE_ASSIGNMENT_SUBMISSIONS', payload: { id, submissions } }));
-        votes.forEach(v => dispatch({ type: 'ADD_STUDENT_VOTE', payload: v }));
-        if (checks.length) await window.Cloud.deleteChecks(checks.map(c => c.id));
-      } catch (e) { console.error('학생 활동 가져오기 오류:', e); }
-      finally { busy = false; }
-    };
-    pull();
-    const t = setInterval(pull, 15000);
-    return () => { alive = false; clearInterval(t); };
-  }, [isDbLoading, authStatus]);
 
   // 학생 화면(QR) 공유: 학생에게 보여줄 내용만 골라 Firestore에 자동으로 올림 (내용이 바뀐 경우에만)
   const [publishStatus, setPublishStatus] = useState({ state: 'off' });
@@ -649,36 +624,6 @@ function AdminSettingsModal({ onClose, onEditSchool }) {
   const [geminiApiKey, setGeminiApiKey] = useState(settings.geminiApiKey || '');
   const [googleApiKey, setGoogleApiKey] = useState(settings.googleApiKey || '');
   const { publishStatus, signOut, userEmail, importDbJson } = useApp();
-  const [teachers, setTeachers] = useState([]);
-  const [newEmail, setNewEmail] = useState('');
-  const [accts, setAccts] = useState({}); // 학생 id → 계정 이메일
-  useEffect(() => { window.Cloud.listStudents().then(l => setAccts(Object.fromEntries(l.map(s => [s.studentId, s.email])))).catch(() => {}); }, []);
-  const [users, setUsers] = useState([]); // 로그인한 적 있는 계정
-  useEffect(() => { window.Cloud.listUsers().then(setUsers).catch(() => {}); }, []);
-  const roleOf = (em) => {
-    if (teachers.includes(em)) return 'teacher';
-    const sid = Object.keys(accts).find(k => accts[k] === em);
-    return sid ? 'stu:' + sid : 'none';
-  };
-  const stuInfo = (sid) => { const s = state.students.find(x => String(x.id) === sid); return s && { studentId: sid, name: s.name, number: s.number }; };
-  const setRole = async (em, v) => {
-    const cur = roleOf(em);
-    if (v === cur) return;
-    try {
-      if (cur === 'teacher') await window.Cloud.setTeachers(teachers.filter(x => x !== em));
-      if (cur.startsWith('stu:')) await window.Cloud.setStudentEmail(stuInfo(cur.slice(4)) || { studentId: cur.slice(4) }, '');
-      if (v === 'teacher') await window.Cloud.setTeachers([...teachers.filter(x => x !== em), em]);
-      if (v.startsWith('stu:')) await window.Cloud.setStudentEmail(stuInfo(v.slice(4)), em);
-      setTeachers(await window.Cloud.getTeachers());
-      setAccts(Object.fromEntries((await window.Cloud.listStudents()).map(s => [s.studentId, s.email])));
-    } catch { showToast('저장하지 못했어요.', 'error'); }
-  };
-  const addTeacher = () => {
-    const e = newEmail.trim().toLowerCase();
-    if (!/^\S+@\S+\.\S+$/.test(e)) { showToast('이메일 형식을 확인해 주세요.', 'error'); return; }
-    if (!teachers.includes(e)) saveTeachers([...teachers, e]);
-    setNewEmail('');
-  };
   const shareUrl = studentPageUrl();
   const copyShare = () => { navigator.clipboard?.writeText(shareUrl).then(() => showToast('학생용 주소를 복사했어요.', 'success'), () => showToast('복사하지 못했어요. 주소를 직접 선택해 복사해 주세요.', 'error')); };
 
@@ -697,21 +642,6 @@ function AdminSettingsModal({ onClose, onEditSchool }) {
             <label>☁️ 로그인 계정</label>
             <div className="share-link"><code>{userEmail || '(알 수 없음)'}</code><button type="button" className="chip-btn" onClick={() => { onClose(); signOut(); }}>로그아웃</button></div>
             <small className="settings-help-text">데이터는 내 Firebase(Firestore)에 저장돼요. 예전 폴더 버전의 db.json이 있다면 한 번 가져올 수 있어요.</small>
-            <label style={{ marginTop: '10px' }}>👥 함께 쓰는 선생님 (구글 이메일)</label>
-            {teachers.map(t => <div key={t} className="share-link"><code>{t}</code>{t !== (userEmail || '').toLowerCase() && <button type="button" className="chip-btn" onClick={() => saveTeachers(teachers.filter(x => x !== t))}>삭제</button>}</div>)}
-            <div className="share-link"><input type="email" aria-label="추가할 선생님 이메일" className="settings-form-input" placeholder="선생님 구글 이메일" value={newEmail} onChange={e => setNewEmail(e.target.value)} onKeyDown={e => e.key === 'Enter' && addTeacher()} /><button type="button" className="chip-btn" onClick={addTeacher}>추가</button></div>
-            <small className="settings-help-text">여기에 넣은 계정이 로그인하면 같은 학급 데이터를 함께 보고 고칠 수 있어요.</small>
-            <label style={{ marginTop: '10px' }}>🧑‍🎓 가입한 계정 (로그인한 적 있는 계정에 역할 지정)</label>
-            {users.length === 0 && <small className="settings-help-text">아직 로그인한 계정이 없어요. 학생이 학생 화면 → 활동 탭에서 한 번 로그인하면 여기에 나타나요.</small>}
-            {users.map(u => (
-              <div key={u.email} className="share-link"><code>{u.name ? `${u.name} (${u.email})` : u.email}</code>
-                <select aria-label={`${u.email} 역할`} className="settings-form-input" value={roleOf(u.email)} disabled={u.email === (userEmail || '').toLowerCase()} onChange={e => setRole(u.email, e.target.value)}>
-                  <option value="none">역할 없음</option>
-                  <option value="teacher">교사</option>
-                  {state.students.map(s => <option key={s.id} value={'stu:' + s.id}>학생 {s.number}번 {s.name}</option>)}
-                </select>
-              </div>
-            ))}
             <input type="file" accept=".json,application/json" aria-label="db.json 가져오기" style={{ marginTop: '6px' }} onChange={e => { const f = e.target.files[0]; if (f) { importDbJson(f); onClose(); } }} />
           </div>
           <div className="settings-form-group">
@@ -3035,7 +2965,7 @@ function StudentApp() {
   // 탭: 주소 끝 #today / #act / #notice / #class / #links 로도 바로 열 수 있음
   const STU_TABS = [
     { key: 'today', label: '오늘', icon: 'calendar' },
-    { key: 'act', label: '활동', icon: 'learning' },
+    { key: 'act', label: '투표', icon: 'learning' },
     { key: 'notice', label: '공지', icon: 'weekly' },
     { key: 'class', label: '우리 반', icon: 'students' },
     { key: 'links', label: '바로가기', icon: 'links' },
@@ -3043,30 +2973,6 @@ function StudentApp() {
   const tab = STU_TABS.some(t => t.key === stuTab) ? stuTab : 'today';
   const goTab = (k) => { setStuTab(k); try { history.replaceState(null, '', '#' + k); } catch {} window.scrollTo(0, 0); };
   const hasPolls = (data?.polls?.length || 0) > 0;
-
-  // 학생 로그인: me = undefined(확인 중) | null(로그인 안 함) | { registered: false } | { studentId, name, number }
-  const [me, setMe] = useState(undefined);
-  const [myVotes, setMyVotes] = useState({});
-  const [sentChecks, setSentChecks] = useState({});
-  const [stuMsg, setStuMsg] = useState('');
-  useEffect(() => {
-    if (!window.Cloud.configured) { setMe(null); return; }
-    return window.Cloud.onUser(async (u) => {
-      if (!u) { setMe(null); return; }
-      try { setMe(await window.Cloud.myStudent() || { registered: false }); setMyVotes(await window.Cloud.myVotes()); }
-      catch { setMe({ registered: false }); }
-    });
-  }, []);
-  const isMe = me && me.studentId;
-  const sendCheck = async (a) => {
-    try { await window.Cloud.sendCheck(a.id, me.studentId); } catch (e) { if (e.code !== 'permission-denied') { setStuMsg('보내지 못했어요. 잠시 뒤 다시 눌러 주세요.'); return; } }
-    setSentChecks(m => ({ ...m, [a.id]: true })); setStuMsg('선생님께 보냈어요!');
-  };
-  const sendVote = async (p, i) => {
-    try { await window.Cloud.sendVote(p.id, i); setStuMsg('투표했어요! 결과는 선생님 앱이 켜져 있을 때 반영돼요.'); }
-    catch (e) { setStuMsg(e.code === 'permission-denied' ? '이미 투표했어요.' : '투표를 보내지 못했어요. 잠시 뒤 다시 눌러 주세요.'); }
-    try { setMyVotes(await window.Cloud.myVotes()); } catch {}
-  };
 
   return (
     <div className="stu has-tabs">
@@ -3091,33 +2997,6 @@ function StudentApp() {
         ))}
       </nav>
 
-      {tab === 'act' && (
-        <section className="wcard" aria-label="내 계정">
-          <div className="wcard-body">
-            {me === undefined ? <p className="lrn-hint">확인 중…</p>
-              : me === null ? <><p className="lrn-hint">내 구글 계정으로 로그인하면 활동 완료를 알리고 투표할 수 있어요.</p><button type="button" className="btn btn-primary" onClick={() => window.Cloud.signIn().catch(() => setStuMsg('로그인하지 못했어요.'))}>구글로 로그인</button></>
-              : !isMe ? <><p className="lrn-hint">선생님이 아직 이 계정을 등록하지 않았어요. 선생님께 이메일을 알려 주세요.</p><button type="button" className="chip-btn" onClick={() => window.Cloud.signOut()}>로그아웃</button></>
-              : <p><strong>{me.number}번 {me.name}</strong> <button type="button" className="chip-btn" onClick={() => window.Cloud.signOut()}>로그아웃</button></p>}
-            {stuMsg && <p className="stu-act-msg" role="status">{stuMsg}</p>}
-          </div>
-        </section>
-      )}
-
-      {tab === 'act' && isMe && data?.activities?.length > 0 && (
-        <section className="wcard" aria-label="활동">
-          <div className="wcard-head"><h2 className="wcard-title">활동</h2></div>
-          <div className="wcard-body">
-            <ul className="stu-past-list">
-              {data.activities.map(a => {
-                const done = a.done.includes(String(me.studentId)) || sentChecks[a.id];
-                return <li key={a.id} className="stu-past-item"><span className="stu-past-text"><strong>{a.title}</strong><span className="num">{a.type} · {(a.date || '').slice(5).replace('-', '/')}</span></span>
-                  <button type="button" className="btn btn-primary" disabled={done} onClick={() => sendCheck(a)}>{done ? '✅ 완료' : '끝냈어요'}</button></li>;
-              })}
-            </ul>
-          </div>
-        </section>
-      )}
-
       {tab === 'act' && data?.polls?.length > 0 && data.polls.map(p => {
         const total = p.votes.reduce((a, b) => a + b, 0);
         return (
@@ -3125,28 +3004,24 @@ function StudentApp() {
             <div className="wcard-head"><h2 className="wcard-title">투표</h2><span className="wcard-meta">총 <strong className="num">{total}</strong>표</span></div>
             <div className="wcard-body">
               <p className="stu-poll-q">{p.question}</p>
-              {isMe && myVotes[p.id] === undefined ? (
-                <div className="stu-poll-opts">{p.options.map((o, i) => <button key={i} type="button" className="btn stu-poll-opt" onClick={() => sendVote(p, i)}>{o}</button>)}</div>
-              ) : (
                 <ul className="stu-poll-results">
                   {p.options.map((o, i) => {
                     const pct = total ? Math.round((p.votes[i] / total) * 100) : 0;
                     return (
-                      <li key={i} className={myVotes[p.id] === i ? 'is-mine' : ''}>
-                        <span className="stu-poll-label">{o}{myVotes[p.id] === i && <em> · 내 선택</em>}</span>
+                      <li key={i}>
+                        <span className="stu-poll-label">{o}</span>
                         <span className="stu-poll-num num">{p.votes[i]}표</span>
                         <span className="stu-poll-bar"><span style={{ width: `${pct}%` }} /></span>
                       </li>
                     );
                   })}
                 </ul>
-              )}
             </div>
           </section>
         );
       })}
 
-      {tab === 'act' && data && !hasPolls && !data.activities?.length && <div className="stu-msg">지금은 활동이나 투표가 없어요.</div>}
+      {tab === 'act' && data && !hasPolls && <div className="stu-msg">지금은 진행 중인 투표가 없어요.</div>}
 
       {tab === 'today' && data && (<>
         <section className="wcard" aria-label="오늘의 시간표">

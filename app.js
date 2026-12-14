@@ -293,16 +293,6 @@ function reducer(state, action) {
         ...state,
         polls: action.payload
       };
-    case 'ADD_STUDENT_VOTE':
-      // 학생이 보낸 표: 계정(uid)당 한 번만 셈
-      return {
-        ...state,
-        polls: state.polls.map(p => String(p.id) !== String(action.payload.pollId) || (p.voters || []).includes(action.payload.uid) || !(action.payload.option >= 0 && action.payload.option < p.options.length) ? p : {
-          ...p,
-          votes: p.options.map((_, i) => ((p.votes || [])[i] || 0) + (i === action.payload.option ? 1 : 0)),
-          voters: [...(p.voters || []), action.payload.uid]
-        })
-      };
     case 'VOTE_POLL':
       return {
         ...state,
@@ -612,7 +602,7 @@ function AppProvider({
         setAuthStatus('connected');
       } catch (e) {
         console.error('데이터를 불러오지 못했어요:', e);
-        setAuthError(e.code === 'permission-denied' ? '이 계정은 선생님으로 등록돼 있지 않아요. 등록된 선생님께 설정(⚙️)에서 이 이메일을 추가해 달라고 하세요. (처음 설정하는 중이라면 보안 규칙을 배포했는지도 확인: firebase deploy --only firestore:rules)' : `Firestore에 연결하지 못했어요 (${e.code || e.message}). 콘솔에서 Firestore 데이터베이스를 만들었는지 확인해 주세요.`);
+        setAuthError(e.code === 'permission-denied' ? '이 계정은 선생님 계정이 아니에요. firestore.rules 에 적은 이메일과 같은 구글 계정으로 로그인해 주세요. (규칙을 게시했는지도 확인해 주세요)' : `Firestore에 연결하지 못했어요 (${e.code || e.message}). 콘솔에서 Firestore 데이터베이스를 만들었는지 확인해 주세요.`);
         setAuthStatus('error');
         setIsDbLoading(false);
       }
@@ -647,53 +637,6 @@ function AppProvider({
       showToast('db.json을 읽지 못했어요. 파일을 확인해 주세요.', 'error');
     }
   };
-
-  // 학생 계정이 보낸 '활동 완료'·투표를 15초마다 가져와 반영 (활동 완료는 반영 후 지움)
-  useEffect(() => {
-    if (isDbLoading || authStatus !== 'connected') return;
-    let alive = true,
-      busy = false;
-    const pull = async () => {
-      if (busy) return;
-      busy = true;
-      try {
-        const {
-          checks,
-          votes
-        } = await window.Cloud.pullInputs();
-        if (!alive) return;
-        const byActivity = {};
-        checks.forEach(c => {
-          (byActivity[c.activityId] = byActivity[c.activityId] || {})[c.studentId] = {
-            timestamp: new Date(c.at).toISOString(),
-            by: 'student'
-          };
-        });
-        Object.entries(byActivity).forEach(([id, submissions]) => dispatch({
-          type: 'UPDATE_ASSIGNMENT_SUBMISSIONS',
-          payload: {
-            id,
-            submissions
-          }
-        }));
-        votes.forEach(v => dispatch({
-          type: 'ADD_STUDENT_VOTE',
-          payload: v
-        }));
-        if (checks.length) await window.Cloud.deleteChecks(checks.map(c => c.id));
-      } catch (e) {
-        console.error('학생 활동 가져오기 오류:', e);
-      } finally {
-        busy = false;
-      }
-    };
-    pull();
-    const t = setInterval(pull, 15000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
-  }, [isDbLoading, authStatus]);
 
   // 학생 화면(QR) 공유: 학생에게 보여줄 내용만 골라 Firestore에 자동으로 올림 (내용이 바뀐 경우에만)
   const [publishStatus, setPublishStatus] = useState({
@@ -1583,54 +1526,6 @@ function AdminSettingsModal({
     userEmail,
     importDbJson
   } = useApp();
-  const [teachers, setTeachers] = useState([]);
-  const [newEmail, setNewEmail] = useState('');
-  const [accts, setAccts] = useState({}); // 학생 id → 계정 이메일
-  useEffect(() => {
-    window.Cloud.listStudents().then(l => setAccts(Object.fromEntries(l.map(s => [s.studentId, s.email])))).catch(() => {});
-  }, []);
-  const [users, setUsers] = useState([]); // 로그인한 적 있는 계정
-  useEffect(() => {
-    window.Cloud.listUsers().then(setUsers).catch(() => {});
-  }, []);
-  const roleOf = em => {
-    if (teachers.includes(em)) return 'teacher';
-    const sid = Object.keys(accts).find(k => accts[k] === em);
-    return sid ? 'stu:' + sid : 'none';
-  };
-  const stuInfo = sid => {
-    const s = state.students.find(x => String(x.id) === sid);
-    return s && {
-      studentId: sid,
-      name: s.name,
-      number: s.number
-    };
-  };
-  const setRole = async (em, v) => {
-    const cur = roleOf(em);
-    if (v === cur) return;
-    try {
-      if (cur === 'teacher') await window.Cloud.setTeachers(teachers.filter(x => x !== em));
-      if (cur.startsWith('stu:')) await window.Cloud.setStudentEmail(stuInfo(cur.slice(4)) || {
-        studentId: cur.slice(4)
-      }, '');
-      if (v === 'teacher') await window.Cloud.setTeachers([...teachers.filter(x => x !== em), em]);
-      if (v.startsWith('stu:')) await window.Cloud.setStudentEmail(stuInfo(v.slice(4)), em);
-      setTeachers(await window.Cloud.getTeachers());
-      setAccts(Object.fromEntries((await window.Cloud.listStudents()).map(s => [s.studentId, s.email])));
-    } catch {
-      showToast('저장하지 못했어요.', 'error');
-    }
-  };
-  const addTeacher = () => {
-    const e = newEmail.trim().toLowerCase();
-    if (!/^\S+@\S+\.\S+$/.test(e)) {
-      showToast('이메일 형식을 확인해 주세요.', 'error');
-      return;
-    }
-    if (!teachers.includes(e)) saveTeachers([...teachers, e]);
-    setNewEmail('');
-  };
   const shareUrl = studentPageUrl();
   const copyShare = () => {
     navigator.clipboard?.writeText(shareUrl).then(() => showToast('학생용 주소를 복사했어요.', 'success'), () => showToast('복사하지 못했어요. 주소를 직접 선택해 복사해 주세요.', 'error'));
@@ -1672,56 +1567,7 @@ function AdminSettingsModal({
     }
   }, "\uB85C\uADF8\uC544\uC6C3")), /*#__PURE__*/React.createElement("small", {
     className: "settings-help-text"
-  }, "\uB370\uC774\uD130\uB294 \uB0B4 Firebase(Firestore)\uC5D0 \uC800\uC7A5\uB3FC\uC694. \uC608\uC804 \uD3F4\uB354 \uBC84\uC804\uC758 db.json\uC774 \uC788\uB2E4\uBA74 \uD55C \uBC88 \uAC00\uC838\uC62C \uC218 \uC788\uC5B4\uC694."), /*#__PURE__*/React.createElement("label", {
-    style: {
-      marginTop: '10px'
-    }
-  }, "\uD83D\uDC65 \uD568\uAED8 \uC4F0\uB294 \uC120\uC0DD\uB2D8 (\uAD6C\uAE00 \uC774\uBA54\uC77C)"), teachers.map(t => /*#__PURE__*/React.createElement("div", {
-    key: t,
-    className: "share-link"
-  }, /*#__PURE__*/React.createElement("code", null, t), t !== (userEmail || '').toLowerCase() && /*#__PURE__*/React.createElement("button", {
-    type: "button",
-    className: "chip-btn",
-    onClick: () => saveTeachers(teachers.filter(x => x !== t))
-  }, "\uC0AD\uC81C"))), /*#__PURE__*/React.createElement("div", {
-    className: "share-link"
-  }, /*#__PURE__*/React.createElement("input", {
-    type: "email",
-    "aria-label": "\uCD94\uAC00\uD560 \uC120\uC0DD\uB2D8 \uC774\uBA54\uC77C",
-    className: "settings-form-input",
-    placeholder: "\uC120\uC0DD\uB2D8 \uAD6C\uAE00 \uC774\uBA54\uC77C",
-    value: newEmail,
-    onChange: e => setNewEmail(e.target.value),
-    onKeyDown: e => e.key === 'Enter' && addTeacher()
-  }), /*#__PURE__*/React.createElement("button", {
-    type: "button",
-    className: "chip-btn",
-    onClick: addTeacher
-  }, "\uCD94\uAC00")), /*#__PURE__*/React.createElement("small", {
-    className: "settings-help-text"
-  }, "\uC5EC\uAE30\uC5D0 \uB123\uC740 \uACC4\uC815\uC774 \uB85C\uADF8\uC778\uD558\uBA74 \uAC19\uC740 \uD559\uAE09 \uB370\uC774\uD130\uB97C \uD568\uAED8 \uBCF4\uACE0 \uACE0\uCE60 \uC218 \uC788\uC5B4\uC694."), /*#__PURE__*/React.createElement("label", {
-    style: {
-      marginTop: '10px'
-    }
-  }, "\uD83E\uDDD1\u200D\uD83C\uDF93 \uAC00\uC785\uD55C \uACC4\uC815 (\uB85C\uADF8\uC778\uD55C \uC801 \uC788\uB294 \uACC4\uC815\uC5D0 \uC5ED\uD560 \uC9C0\uC815)"), users.length === 0 && /*#__PURE__*/React.createElement("small", {
-    className: "settings-help-text"
-  }, "\uC544\uC9C1 \uB85C\uADF8\uC778\uD55C \uACC4\uC815\uC774 \uC5C6\uC5B4\uC694. \uD559\uC0DD\uC774 \uD559\uC0DD \uD654\uBA74 \u2192 \uD65C\uB3D9 \uD0ED\uC5D0\uC11C \uD55C \uBC88 \uB85C\uADF8\uC778\uD558\uBA74 \uC5EC\uAE30\uC5D0 \uB098\uD0C0\uB098\uC694."), users.map(u => /*#__PURE__*/React.createElement("div", {
-    key: u.email,
-    className: "share-link"
-  }, /*#__PURE__*/React.createElement("code", null, u.name ? `${u.name} (${u.email})` : u.email), /*#__PURE__*/React.createElement("select", {
-    "aria-label": `${u.email} 역할`,
-    className: "settings-form-input",
-    value: roleOf(u.email),
-    disabled: u.email === (userEmail || '').toLowerCase(),
-    onChange: e => setRole(u.email, e.target.value)
-  }, /*#__PURE__*/React.createElement("option", {
-    value: "none"
-  }, "\uC5ED\uD560 \uC5C6\uC74C"), /*#__PURE__*/React.createElement("option", {
-    value: "teacher"
-  }, "\uAD50\uC0AC"), state.students.map(s => /*#__PURE__*/React.createElement("option", {
-    key: s.id,
-    value: 'stu:' + s.id
-  }, "\uD559\uC0DD ", s.number, "\uBC88 ", s.name))))), /*#__PURE__*/React.createElement("input", {
+  }, "\uB370\uC774\uD130\uB294 \uB0B4 Firebase(Firestore)\uC5D0 \uC800\uC7A5\uB3FC\uC694. \uC608\uC804 \uD3F4\uB354 \uBC84\uC804\uC758 db.json\uC774 \uC788\uB2E4\uBA74 \uD55C \uBC88 \uAC00\uC838\uC62C \uC218 \uC788\uC5B4\uC694."), /*#__PURE__*/React.createElement("input", {
     type: "file",
     accept: ".json,application/json",
     "aria-label": "db.json \uAC00\uC838\uC624\uAE30",
@@ -6688,7 +6534,7 @@ function StudentApp() {
     icon: 'calendar'
   }, {
     key: 'act',
-    label: '활동',
+    label: '투표',
     icon: 'learning'
   }, {
     key: 'notice',
@@ -6712,61 +6558,6 @@ function StudentApp() {
     window.scrollTo(0, 0);
   };
   const hasPolls = (data?.polls?.length || 0) > 0;
-
-  // 학생 로그인: me = undefined(확인 중) | null(로그인 안 함) | { registered: false } | { studentId, name, number }
-  const [me, setMe] = useState(undefined);
-  const [myVotes, setMyVotes] = useState({});
-  const [sentChecks, setSentChecks] = useState({});
-  const [stuMsg, setStuMsg] = useState('');
-  useEffect(() => {
-    if (!window.Cloud.configured) {
-      setMe(null);
-      return;
-    }
-    return window.Cloud.onUser(async u => {
-      if (!u) {
-        setMe(null);
-        return;
-      }
-      try {
-        setMe((await window.Cloud.myStudent()) || {
-          registered: false
-        });
-        setMyVotes(await window.Cloud.myVotes());
-      } catch {
-        setMe({
-          registered: false
-        });
-      }
-    });
-  }, []);
-  const isMe = me && me.studentId;
-  const sendCheck = async a => {
-    try {
-      await window.Cloud.sendCheck(a.id, me.studentId);
-    } catch (e) {
-      if (e.code !== 'permission-denied') {
-        setStuMsg('보내지 못했어요. 잠시 뒤 다시 눌러 주세요.');
-        return;
-      }
-    }
-    setSentChecks(m => ({
-      ...m,
-      [a.id]: true
-    }));
-    setStuMsg('선생님께 보냈어요!');
-  };
-  const sendVote = async (p, i) => {
-    try {
-      await window.Cloud.sendVote(p.id, i);
-      setStuMsg('투표했어요! 결과는 선생님 앱이 켜져 있을 때 반영돼요.');
-    } catch (e) {
-      setStuMsg(e.code === 'permission-denied' ? '이미 투표했어요.' : '투표를 보내지 못했어요. 잠시 뒤 다시 눌러 주세요.');
-    }
-    try {
-      setMyVotes(await window.Cloud.myVotes());
-    } catch {}
-  };
   return /*#__PURE__*/React.createElement("div", {
     className: "stu has-tabs"
   }, /*#__PURE__*/React.createElement("header", {
@@ -6797,59 +6588,7 @@ function StudentApp() {
   }, /*#__PURE__*/React.createElement(Icon, {
     name: t.icon,
     size: 22
-  }), /*#__PURE__*/React.createElement("span", null, t.label)))), tab === 'act' && /*#__PURE__*/React.createElement("section", {
-    className: "wcard",
-    "aria-label": "\uB0B4 \uACC4\uC815"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "wcard-body"
-  }, me === undefined ? /*#__PURE__*/React.createElement("p", {
-    className: "lrn-hint"
-  }, "\uD655\uC778 \uC911\u2026") : me === null ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("p", {
-    className: "lrn-hint"
-  }, "\uB0B4 \uAD6C\uAE00 \uACC4\uC815\uC73C\uB85C \uB85C\uADF8\uC778\uD558\uBA74 \uD65C\uB3D9 \uC644\uB8CC\uB97C \uC54C\uB9AC\uACE0 \uD22C\uD45C\uD560 \uC218 \uC788\uC5B4\uC694."), /*#__PURE__*/React.createElement("button", {
-    type: "button",
-    className: "btn btn-primary",
-    onClick: () => window.Cloud.signIn().catch(() => setStuMsg('로그인하지 못했어요.'))
-  }, "\uAD6C\uAE00\uB85C \uB85C\uADF8\uC778")) : !isMe ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("p", {
-    className: "lrn-hint"
-  }, "\uC120\uC0DD\uB2D8\uC774 \uC544\uC9C1 \uC774 \uACC4\uC815\uC744 \uB4F1\uB85D\uD558\uC9C0 \uC54A\uC558\uC5B4\uC694. \uC120\uC0DD\uB2D8\uAED8 \uC774\uBA54\uC77C\uC744 \uC54C\uB824 \uC8FC\uC138\uC694."), /*#__PURE__*/React.createElement("button", {
-    type: "button",
-    className: "chip-btn",
-    onClick: () => window.Cloud.signOut()
-  }, "\uB85C\uADF8\uC544\uC6C3")) : /*#__PURE__*/React.createElement("p", null, /*#__PURE__*/React.createElement("strong", null, me.number, "\uBC88 ", me.name), " ", /*#__PURE__*/React.createElement("button", {
-    type: "button",
-    className: "chip-btn",
-    onClick: () => window.Cloud.signOut()
-  }, "\uB85C\uADF8\uC544\uC6C3")), stuMsg && /*#__PURE__*/React.createElement("p", {
-    className: "stu-act-msg",
-    role: "status"
-  }, stuMsg))), tab === 'act' && isMe && data?.activities?.length > 0 && /*#__PURE__*/React.createElement("section", {
-    className: "wcard",
-    "aria-label": "\uD65C\uB3D9"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "wcard-head"
-  }, /*#__PURE__*/React.createElement("h2", {
-    className: "wcard-title"
-  }, "\uD65C\uB3D9")), /*#__PURE__*/React.createElement("div", {
-    className: "wcard-body"
-  }, /*#__PURE__*/React.createElement("ul", {
-    className: "stu-past-list"
-  }, data.activities.map(a => {
-    const done = a.done.includes(String(me.studentId)) || sentChecks[a.id];
-    return /*#__PURE__*/React.createElement("li", {
-      key: a.id,
-      className: "stu-past-item"
-    }, /*#__PURE__*/React.createElement("span", {
-      className: "stu-past-text"
-    }, /*#__PURE__*/React.createElement("strong", null, a.title), /*#__PURE__*/React.createElement("span", {
-      className: "num"
-    }, a.type, " \xB7 ", (a.date || '').slice(5).replace('-', '/'))), /*#__PURE__*/React.createElement("button", {
-      type: "button",
-      className: "btn btn-primary",
-      disabled: done,
-      onClick: () => sendCheck(a)
-    }, done ? '✅ 완료' : '끝냈어요'));
-  })))), tab === 'act' && data?.polls?.length > 0 && data.polls.map(p => {
+  }), /*#__PURE__*/React.createElement("span", null, t.label)))), tab === 'act' && data?.polls?.length > 0 && data.polls.map(p => {
     const total = p.votes.reduce((a, b) => a + b, 0);
     return /*#__PURE__*/React.createElement("section", {
       key: p.id,
@@ -6867,23 +6606,15 @@ function StudentApp() {
       className: "wcard-body"
     }, /*#__PURE__*/React.createElement("p", {
       className: "stu-poll-q"
-    }, p.question), isMe && myVotes[p.id] === undefined ? /*#__PURE__*/React.createElement("div", {
-      className: "stu-poll-opts"
-    }, p.options.map((o, i) => /*#__PURE__*/React.createElement("button", {
-      key: i,
-      type: "button",
-      className: "btn stu-poll-opt",
-      onClick: () => sendVote(p, i)
-    }, o))) : /*#__PURE__*/React.createElement("ul", {
+    }, p.question), /*#__PURE__*/React.createElement("ul", {
       className: "stu-poll-results"
     }, p.options.map((o, i) => {
       const pct = total ? Math.round(p.votes[i] / total * 100) : 0;
       return /*#__PURE__*/React.createElement("li", {
-        key: i,
-        className: myVotes[p.id] === i ? 'is-mine' : ''
+        key: i
       }, /*#__PURE__*/React.createElement("span", {
         className: "stu-poll-label"
-      }, o, myVotes[p.id] === i && /*#__PURE__*/React.createElement("em", null, " \xB7 \uB0B4 \uC120\uD0DD")), /*#__PURE__*/React.createElement("span", {
+      }, o), /*#__PURE__*/React.createElement("span", {
         className: "stu-poll-num num"
       }, p.votes[i], "\uD45C"), /*#__PURE__*/React.createElement("span", {
         className: "stu-poll-bar"
@@ -6893,9 +6624,9 @@ function StudentApp() {
         }
       })));
     }))));
-  }), tab === 'act' && data && !hasPolls && !data.activities?.length && /*#__PURE__*/React.createElement("div", {
+  }), tab === 'act' && data && !hasPolls && /*#__PURE__*/React.createElement("div", {
     className: "stu-msg"
-  }, "\uC9C0\uAE08\uC740 \uD65C\uB3D9\uC774\uB098 \uD22C\uD45C\uAC00 \uC5C6\uC5B4\uC694."), tab === 'today' && data && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("section", {
+  }, "\uC9C0\uAE08\uC740 \uC9C4\uD589 \uC911\uC778 \uD22C\uD45C\uAC00 \uC5C6\uC5B4\uC694."), tab === 'today' && data && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("section", {
     className: "wcard",
     "aria-label": "\uC624\uB298\uC758 \uC2DC\uAC04\uD45C"
   }, /*#__PURE__*/React.createElement("div", {

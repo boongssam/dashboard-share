@@ -1,51 +1,18 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // 선생님 이메일 목록(config/teachers.emails). 처음 로그인한 계정이 목록을 만들고, 이후에는 목록에 있는 선생님만 고칠 수 있음
-    function isTeacher() {
-      return request.auth != null
-        && exists(/databases/$(database)/documents/config/teachers)
-        && request.auth.token.email.lower() in get(/databases/$(database)/documents/config/teachers).data.emails;
+    // 선생님(주인) 구글 계정. 아래 이메일을 내 구글 이메일로 바꿔서 게시하세요.
+    function isOwner() {
+      return request.auth != null && request.auth.token.email == 'YOUR_EMAIL@gmail.com';
     }
-    function email() { return request.auth.token.email.lower(); }
-    // 학생 계정: students/{이메일} 문서가 있으면 그 이메일은 학생(문서의 studentId = 학급 명단의 학생 id)
-    function isStudent() { return request.auth != null && exists(/databases/$(database)/documents/students/$(email())); }
-    function myStudentId() { return get(/databases/$(database)/documents/students/$(email())).data.studentId; }
-
-    match /config/teachers {
-      allow get: if request.auth != null && (resource == null || isTeacher());
-      allow create: if request.auth != null && request.resource.data.emails == [request.auth.token.email.lower()];
-      allow update: if isTeacher() && request.auth.token.email.lower() in request.resource.data.emails;
-    }
-    // 로그인한 계정 기록: 본인이 자기 기록만 남기고, 선생님이 목록을 봄 (설정에서 교사/학생 역할 지정)
-    match /users/{uid} {
-      allow write: if request.auth != null && request.auth.uid == uid && request.resource.data.email == email();
-      allow read: if isTeacher() || (request.auth != null && request.auth.uid == uid);
-    }
-    match /students/{em} {
-      allow get: if request.auth != null && (em == email() || isTeacher());
-      allow list, write: if isTeacher();
-    }
-    // 학생이 보낸 '활동 완료'(자기 번호로만, 활동당 1개). 선생님 앱이 읽어 반영하고 지움
-    match /checks/{id} {
-      allow create: if isStudent() && request.resource.data.studentId == myStudentId()
-        && id == request.resource.data.activityId + '_' + request.resource.data.studentId;
-      allow read, delete: if isTeacher();
-    }
-    // 학생 투표(계정당 투표 1개, 고치기 불가). 본인 표만 읽을 수 있음
-    match /votes/{id} {
-      allow create: if isStudent() && request.resource.data.uid == request.auth.uid
-        && id == request.resource.data.pollId + '_' + request.auth.uid;
-      allow read: if isTeacher() || (request.auth != null && resource.data.uid == request.auth.uid);
-    }
-    // 학생 화면용 공개 데이터: 누구나 읽기, 선생님만 쓰기
+    // 학생 화면용 공개 데이터: 누구나 읽기, 주인만 쓰기 (학생은 로그인 없이 읽기만)
     match /public/{doc} {
       allow read: if true;
-      allow write: if isTeacher();
+      allow write: if isOwner();
     }
-    // 학급 데이터(학생 정보·출결 등): 선생님만 읽기/쓰기
+    // 학급 데이터(학생 정보·출결 등): 주인만 읽기/쓰기
     match /db/{doc} {
-      allow read, write: if isTeacher();
+      allow read, write: if isOwner();
     }
   }
 }
