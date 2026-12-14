@@ -46,6 +46,10 @@
       polls: (db.polls || []).filter(function (p) { return p && p.isActive !== false && Array.isArray(p.options); }).map(function (p) {
         return { id: String(p.id), question: p.question, options: p.options.slice(), votes: p.options.map(function (_, i) { return (p.votes && p.votes[i]) || 0; }) };
       }),
+      // 활동 목록(학생이 '끝냈어요'를 보낼 대상): 최근 것부터 최대 30개, 완료한 학생 id 포함
+      activities: (db.assignments || []).filter(function (a) { return a.subject === '활동'; })
+        .sort(function (a, b) { return new Date(b.createdAt || 0) - new Date(a.createdAt || 0); }).slice(0, 30)
+        .map(function (a) { return { id: String(a.id), title: a.title, type: a.type || '과제', date: (a.createdAt || a.dueDate || '').slice(0, 10), done: Object.keys(a.submissions || {}).filter(function (k) { return a.submissions[k]; }) }; }),
       links: quickLinks.filter(function (l) { return /^https?:\/\//i.test(l.url || ''); }).map(function (l) { return { id: l.id, title: l.title, url: l.url, icon: l.icon || '', desc: l.desc || '' }; }),
     };
   }
