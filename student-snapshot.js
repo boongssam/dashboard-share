@@ -1,20 +1,18 @@
-/* 학생 화면(QR)에 보여줄 내용만 골라 담는 함수 — 브라우저(app.js)와 교실 서버(server.js)가 함께 씀
+/* 학생 화면(QR)에 보여줄 내용만 골라 담는 함수
    전화번호·알레르기·생일·출결·학생 기록·비밀번호·API 키는 절대 넣지 않음 (아래에 적은 항목만 골라 담음) */
 (function (root) {
-  var CLASS_LABEL = { school: '하남중앙초등학교', klass: '4학년 2반', teacher: '김대붕 선생님' };
+  // 학교·학급·교사 이름은 설정(settings)에서 가져옴. atpt/schul 은 학생 화면이 급식을 찾을 NEIS 코드
+  function classLabel(s) {
+    s = s || {};
+    return { school: s.schoolName || '', klass: [s.grade && s.grade + '학년', s.classNo && s.classNo + '반'].filter(Boolean).join(' '),
+      teacher: s.teacherName ? s.teacherName + ' 선생님' : '', mark: s.grade && s.classNo ? s.grade + '·' + s.classNo : '', atpt: s.neisAtpt || '', schul: s.neisSchul || '' };
+  }
 
   function pad(n) { return String(n).padStart(2, '0'); }
   function isoDate(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
   function weekStart(d) { var x = new Date(d); var day = x.getDay(); x.setDate(x.getDate() - (day === 0 ? 6 : day - 1)); x.setHours(0, 0, 0, 0); return x; }
 
-  // 학습 관리의 가장 최근 '활동' (선생님 화면의 활동 완료 체크와 같은 기준)
-  function currentActivity(db) {
-    return (db.assignments || []).filter(function (a) { return a.subject === '활동'; })
-      .sort(function (a, b) { return new Date(b.createdAt || 0) - new Date(a.createdAt || 0); })[0] || null;
-  }
-
-  // opts.withActivity: 교실 서버(같은 학교망)에서만 — 활동 체크용으로 반 명단(번호·이름)과 완료한 학생 id를 함께 담음
-  function build(db, now, opts) {
+  function build(db, now) {
     db = db || {};
     var students = db.students || [], weeklyPlans = db.weeklyPlans || {}, ddays = db.ddays || [];
     var announcements = db.announcements || [], quickLinks = db.quickLinks || [], settings = db.settings || {};
@@ -36,19 +34,9 @@
       });
     });
     var ranked = students.slice().sort(function (a, b) { return (b.points || 0) - (a.points || 0); }).slice(0, 5);
-    var extra = {};
-    if (opts && opts.withActivity) {
-      var pack = function (a) { return { id: String(a.id), title: a.title, type: a.type || '과제', date: (a.createdAt || a.dueDate || '').slice(0, 10), done: Object.keys(a.submissions || {}).filter(function (k) { return a.submissions[k]; }) }; };
-      // 지난 활동까지 모두 (최근 것부터, 최대 60개). 맨 앞이 '오늘의 활동'
-      var all = (db.assignments || []).filter(function (a) { return a.subject === '활동'; })
-        .sort(function (a, b) { return new Date(b.createdAt || 0) - new Date(a.createdAt || 0); }).slice(0, 60).map(pack);
-      extra.roster = students.map(function (s) { return { id: String(s.id), number: s.number, name: s.name }; });
-      extra.activities = all;
-      extra.activity = all[0] || null;
-    }
-    return Object.assign(extra, {
+    return {
       v: 1,
-      label: CLASS_LABEL,
+      label: classLabel(settings),
       weeklyPlans: plans,
       ddays: ddays.map(function (e) { return { name: e.name, date: e.date, emoji: e.emoji || '' }; }),
       announcements: announcements.map(function (n) { return { id: n.id, title: n.title, content: n.content || '', type: n.type || 'general', date: n.date }; }),
@@ -59,8 +47,8 @@
         return { id: String(p.id), question: p.question, options: p.options.slice(), votes: p.options.map(function (_, i) { return (p.votes && p.votes[i]) || 0; }) };
       }),
       links: quickLinks.filter(function (l) { return /^https?:\/\//i.test(l.url || ''); }).map(function (l) { return { id: l.id, title: l.title, url: l.url, icon: l.icon || '', desc: l.desc || '' }; }),
-    });
+    };
   }
 
-  root.StudentSnapshot = { build: build, currentActivity: currentActivity, CLASS_LABEL: CLASS_LABEL };
+  root.StudentSnapshot = { build: build, classLabel: classLabel };
 })(typeof window !== 'undefined' ? window : globalThis);

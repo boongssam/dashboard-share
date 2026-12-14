@@ -27,109 +27,14 @@ const DEFAULT_DB = {
     dashboardLayouts: null,
     adminPassword: '',
     geminiApiKey: '',
+    schoolName: '', grade: '', classNo: '', teacherName: '', // 처음 실행 때 입력
+    neisAtpt: '', neisSchul: '', // NEIS 학교 코드(급식·학사일정용)
   },
 };
 
-/* ===================== IndexedDB: 폴더 핸들 저장 ===================== */
-const IDB_NAME = 'boongssam-local';
-const IDB_STORE = 'handles';
-const IDB_KEY = 'dataDir';
+window.LocalStore = { DEFAULT_DB };
 
-function openHandleDb() {
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open(IDB_NAME, 1);
-    req.onupgradeneeded = () => req.result.createObjectStore(IDB_STORE);
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
-}
-
-async function saveHandle(handle) {
-  const db = await openHandleDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(IDB_STORE, 'readwrite');
-    tx.objectStore(IDB_STORE).put(handle, IDB_KEY);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-}
-
-async function loadSavedHandle() {
-  const db = await openHandleDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(IDB_STORE, 'readonly');
-    const req = tx.objectStore(IDB_STORE).get(IDB_KEY);
-    req.onsuccess = () => resolve(req.result || null);
-    req.onerror = () => reject(req.error);
-  });
-}
-
-/* ===================== 폴더 권한 ===================== */
-async function ensurePermission(handle, requestIfNeeded) {
-  const opts = { mode: 'readwrite' };
-  if ((await handle.queryPermission(opts)) === 'granted') return true;
-  if (!requestIfNeeded) return false;
-  return (await handle.requestPermission(opts)) === 'granted';
-}
-
-/* 폴더를 처음 고를 때(또는 다시 고를 때) 호출 */
-async function pickFolder() {
-  const handle = await window.showDirectoryPicker();
-  await ensurePermission(handle, true);
-  try { await navigator.storage.persist(); } catch (e) { /* 지원 안 해도 무방 */ }
-  // 브라우저 저장소가 멈춰 있어도 폴더는 이번 접속 동안 쓸 수 있게, 저장은 3초만 기다림 (다음 접속 때는 폴더를 다시 골라야 함)
-  try {
-    await Promise.race([saveHandle(handle), new Promise((_, rej) => setTimeout(() => rej(new Error('저장 시간 초과')), 3000))]);
-  } catch (e) { console.warn('폴더 정보를 브라우저에 저장하지 못했어요:', e); }
-  return handle;
-}
-
-/* 저장해둔 폴더가 있으면 반환, 권한이 끊겼으면 재요청(사용자 클릭 필요) */
-async function getActiveFolder() {
-  // 브라우저 저장소가 응답하지 않으면 '불러오는 중...' 에서 영영 멈추므로, 6초 안에 못 읽으면 폴더 선택 화면으로 넘김
-  const stuck = new Promise((resolve) => setTimeout(() => {
-    console.warn('저장된 폴더 정보를 읽지 못해 폴더 선택 화면으로 넘어갑니다.');
-    resolve(null);
-  }, 6000));
-  const read = (async () => {
-    const handle = await loadSavedHandle();
-    if (!handle) return null;
-    const ok = await ensurePermission(handle, false);
-    if (ok) return handle;
-    return { needsReconnect: true, handle };
-  })();
-  return Promise.race([read, stuck]);
-}
-
-async function reconnectFolder(handle) {
-  const ok = await ensurePermission(handle, true);
-  return ok ? handle : null;
-}
-
-/* ===================== db.json 읽기/쓰기 ===================== */
-async function readDb(folderHandle) {
-  try {
-    const fileHandle = await folderHandle.getFileHandle('db.json', { create: false });
-    const file = await fileHandle.getFile();
-    const text = await file.text();
-    return { ...DEFAULT_DB, ...JSON.parse(text) };
-  } catch (e) {
-    // 파일이 아직 없으면 기본값으로 새로 만들어줌
-    await writeDb(folderHandle, DEFAULT_DB);
-    return { ...DEFAULT_DB };
-  }
-}
-
-async function writeDb(folderHandle, data) {
-  const fileHandle = await folderHandle.getFileHandle('db.json', { create: true });
-  const writable = await fileHandle.createWritable();
-  await writable.write(JSON.stringify(data, null, 2));
-  await writable.close();
-}
-
-window.LocalStore = { DEFAULT_DB, pickFolder, getActiveFolder, reconnectFolder, readDb, writeDb };
-
-/* ===================== 데모/테스트 모드: 주소 끝에 ?mock=1 을 붙이면 실제 폴더 없이 메모리상의 가짜 데이터로 둘러볼 수 있음 ===================== */
+/* ===================== 데모/테스트 모드: 주소 끝에 ?mock=1 을 붙이면 Firebase 없이 가짜 데이터로 둘러볼 수 있음 ===================== */
 if (location.search.includes('mock=1')) {
   let MOCK_DATA = JSON.parse(JSON.stringify(DEFAULT_DB));
   MOCK_DATA.students = [
@@ -156,23 +61,8 @@ if (location.search.includes('mock=1')) {
   MOCK_DATA.settings.googleApiKey = "mock";
   MOCK_DATA.settings.calendarId1 = 'ko.south_korea#holiday@group.v.calendar.google.com'; // 공개 공휴일 달력(확인용)
 
-  const fakeHandle = {
-    queryPermission: async () => 'granted',
-    requestPermission: async () => 'granted',
-    getFileHandle: async () => ({
-      // 같은 탭에서 새로고침해도 남도록 sessionStorage에 둠 (탭을 닫으면 초기화)
-      getFile: async () => ({ text: async () => { try { return sessionStorage.getItem('mockDb') || JSON.stringify(MOCK_DATA); } catch { return JSON.stringify(MOCK_DATA); } } }),
-      createWritable: async () => ({
-        write: async (text) => { MOCK_DATA = JSON.parse(text); try { sessionStorage.setItem('mockDb', text); } catch {} },
-        close: async () => {},
-      }),
-    }),
-  };
-
-  window.LocalStore.pickFolder = async () => fakeHandle;
-  window.LocalStore.getActiveFolder = async () => fakeHandle;
-  window.LocalStore.reconnectFolder = async () => fakeHandle;
-  console.warn('[mock 모드] 실제 폴더 대신 메모리 안의 가짜 데이터를 사용합니다. 새로고침하면 초기화됩니다.');
+  window.MOCK_DB = MOCK_DATA;
+  console.warn('[mock 모드] Firebase 대신 가짜 데이터를 사용합니다. 탭을 닫으면 초기화됩니다.');
 }
 
 /* ===================== 날짜/기타 헬퍼 (utils/helpers.js 포팅) ===================== */
@@ -307,8 +197,18 @@ window.Helpers = {
 };
 
 /* ===================== NEIS API (급식 / 학사일정) ===================== */
-const ATPT_OFCDC_SC_CODE = 'F10';
-const SD_SCHUL_CODE = '7402204'; // 하남중앙초 (NEIS 학교기본정보에서 확인)
+let ATPT_OFCDC_SC_CODE = '', SD_SCHUL_CODE = ''; // setSchool 로 설정 (설정에 저장된 학교 코드)
+const SCHOOL_URL = 'https://open.neis.go.kr/hub/schoolInfo';
+function setSchool(atpt, schul) { ATPT_OFCDC_SC_CODE = atpt || ''; SD_SCHUL_CODE = schul || ''; }
+
+// 학교 이름으로 NEIS 학교 코드 찾기 → [{ name, atpt, schul, addr }]
+async function findSchool(name) {
+  const res = await fetch(`${SCHOOL_URL}?Type=json&pIndex=1&pSize=20&SCHUL_NM=${encodeURIComponent(name)}`, { signal: AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined });
+  if (!res.ok) throw new Error('network');
+  const data = await res.json();
+  const rows = data.schoolInfo ? data.schoolInfo[1].row : [];
+  return rows.map(r => ({ name: r.SCHUL_NM, atpt: r.ATPT_OFCDC_SC_CODE, schul: r.SD_SCHUL_CODE, addr: r.ORG_RDNMA || '' }));
+}
 const MEAL_URL = 'https://open.neis.go.kr/hub/mealServiceDietInfo';
 const SCHEDULE_URL = 'https://open.neis.go.kr/hub/SchoolSchedule';
 
@@ -318,6 +218,7 @@ function neisTodayString() {
 }
 
 async function fetchTodayLunch(date = neisTodayString()) {
+  if (!SD_SCHUL_CODE) return null;
   try {
     const url = `${MEAL_URL}?Type=json&pIndex=1&pSize=1&ATPT_OFCDC_SC_CODE=${ATPT_OFCDC_SC_CODE}&SD_SCHUL_CODE=${SD_SCHUL_CODE}&MLSV_YMD=${date}`;
     const res = await fetch(url, { signal: AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined }); // NEIS가 막힌 망에서 무한 대기하지 않게
@@ -334,6 +235,7 @@ async function fetchTodayLunch(date = neisTodayString()) {
 }
 
 async function fetchSchoolHoliday(date = neisTodayString()) {
+  if (!SD_SCHUL_CODE) return null;
   try {
     const url = `${SCHEDULE_URL}?Type=json&pIndex=1&pSize=10&ATPT_OFCDC_SC_CODE=${ATPT_OFCDC_SC_CODE}&SD_SCHUL_CODE=${SD_SCHUL_CODE}&AA_YMD=${date}`;
     const res = await fetch(url, { signal: AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined });
@@ -347,7 +249,7 @@ async function fetchSchoolHoliday(date = neisTodayString()) {
   } catch (e) { console.error('학사일정 정보를 가져오는 중 오류 발생:', e); return null; }
 }
 
-window.NeisApi = { fetchTodayLunch, fetchSchoolHoliday };
+window.NeisApi = { fetchTodayLunch, fetchSchoolHoliday, setSchool, findSchool };
 
 /* ===================== 날씨 · 미세먼지 (Open-Meteo, 키 필요 없음) ===================== */
 const WEATHER_LAT = 35.1526, WEATHER_LON = 126.8895; // 광주 서구

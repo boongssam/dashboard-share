@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
-  <title>학급 대시보드 | 붕쌤 (로컬 버전)</title>
+  <title>학급 대시보드</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏫</text></svg>" />
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -35,8 +35,15 @@
   <script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
   <script src="https://unpkg.com/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
 
+  <!-- Firebase (로그인 + 데이터 저장) -->
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
+
   <!-- 같은 폴더의 로컬 js 파일 (app.js는 app.jsx를 미리 컴파일해둔 일반 js) -->
   <script src="local.js"></script>
+  <script src="firebase-config.js"></script>
+  <script src="firebase.js"></script>
   <script src="student-snapshot.js"></script>
   <script src="app.js"></script>
 </body>

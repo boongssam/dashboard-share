@@ -8,7 +8,6 @@ const { fetchWeather } = window.WeatherApi;
 const { generateBehaviorSummary } = window.GeminiApi;
 const { extractCalendarId, fetchCalendarEvents, placeEventsInWeek } = window.GoogleCalApi;
 const { downloadStudentTemplate, parseStudentExcel } = window.ExcelApi;
-const { pickFolder, getActiveFolder, reconnectFolder, readDb, writeDb } = window.LocalStore;
 
 /* ===================================================================
    AppContext (서버 대신 로컬 폴더에 읽고 쓰는 버전)
@@ -109,7 +108,6 @@ function reducer(state, action) {
     case 'ADD_POLL': return { ...state, polls: [...state.polls, action.payload] };
     case 'DELETE_POLL': return { ...state, polls: state.polls.filter(p => p.id !== action.payload) };
     case 'SET_POLLS': return { ...state, polls: action.payload };
-    case 'ADD_POLL_VOTES': return { ...state, polls: state.polls.map(p => String(p.id) === String(action.payload.pollId) ? { ...p, votes: p.options.map((_, i) => ((p.votes || [])[i] || 0) + (action.payload.counts[i] || 0)) } : p) };
     case 'VOTE_POLL': return { ...state, polls: state.polls.map(p => p.id === action.payload.pollId ? { ...p, votes: action.payload.newVotes } : p) };
     case 'ADD_TOAST': return { ...state, toasts: [...state.toasts, action.payload] };
     case 'REMOVE_TOAST': return { ...state, toasts: state.toasts.filter(t => t.id !== action.payload) };
@@ -147,70 +145,23 @@ function reducer(state, action) {
 }
 
 /* ===================================================================
-   학생 화면(QR) 공유 — 선생님 앱이 올리는 공개 스냅샷
+   학생 화면(QR) 공유 — 선생님 앱이 Firestore(public/snapshot)에 올리는 공개 스냅샷
    전화번호·알레르기·생일·출결·기록·비밀번호·API 키는 절대 넣지 않음 (아래에 적은 항목만 골라 담음)
    =================================================================== */
-const CLASS_LABEL = window.StudentSnapshot.CLASS_LABEL;
-const STUDENT_API_PATH = '/api/student';
+const classLabel = window.StudentSnapshot.classLabel;
+function studentPageUrl() { return `${location.origin}${location.pathname}?student`; }
 
-// 배포된 주소에서 열면 같은 사이트의 API, 파일(file://)로 열면 설정에 넣은 배포 주소의 API
-function studentApiUrl(settings) {
-  if (location.protocol !== 'file:') return STUDENT_API_PATH;
-  const base = (settings?.studentSiteUrl || '').trim().replace(/\/+$/, '');
-  return /^https:\/\//.test(base) ? base + STUDENT_API_PATH : '';
-}
-function studentPageUrl(settings) {
-  if (location.protocol !== 'file:') return `${location.origin}${location.pathname}?student`;
-  const base = (settings?.studentSiteUrl || '').trim().replace(/\/+$/, '');
-  return /^https:\/\//.test(base) ? `${base}/?student` : '';
-}
-
-// 실제 고르는 규칙은 student-snapshot.js 한 곳에 있음 (교실 서버 server.js 도 같은 함수를 씀)
+// 실제 고르는 규칙은 student-snapshot.js 한 곳에 있음
 const buildStudentSnapshot = (state) => window.StudentSnapshot.build(state);
-
-// 데이터 폴더의 checks/*.json (교실 서버가 남긴 학생 '활동 완료')을 읽어 apply(활동id, {학생id: 기록}) 로 넘기고 지움
-async function pullStudentChecks(folder, apply) {
-  let dir;
-  try { dir = await folder.getDirectoryHandle('checks'); } catch { return 0; }
-  const got = {}, seen = [];
-  for await (const [name, h] of dir.entries()) {
-    if (h.kind !== 'file' || !name.endsWith('.json')) continue;
-    try {
-      const c = JSON.parse(await (await h.getFile()).text());
-      if (c.activityId && c.studentId) (got[c.activityId] = got[c.activityId] || {})[c.studentId] = { timestamp: c.at || new Date().toISOString(), by: 'student' };
-    } catch { /* 깨진 파일은 그냥 지움 */ }
-    seen.push(name);
-  }
-  Object.entries(got).forEach(([id, submissions]) => apply(id, submissions));
-  for (const n of seen) await dir.removeEntry(n).catch(() => {});
-  return seen.length;
-}
-
-// 데이터 폴더의 votes/*.json (교실 서버가 남긴 학생 폰 투표)을 투표별로 세어 apply(투표id, [항목별 표 수]) 로 넘기고 지움
-async function pullStudentVotes(folder, apply) {
-  let dir;
-  try { dir = await folder.getDirectoryHandle('votes'); } catch { return 0; }
-  const counts = {}, seen = [];
-  for await (const [name, h] of dir.entries()) {
-    if (h.kind !== 'file' || !name.endsWith('.json')) continue;
-    try {
-      const v = JSON.parse(await (await h.getFile()).text());
-      if (v.pollId && Number.isInteger(v.option) && v.option >= 0) { const c = counts[v.pollId] = counts[v.pollId] || []; c[v.option] = (c[v.option] || 0) + 1; }
-    } catch { /* 깨진 파일은 그냥 지움 */ }
-    seen.push(name);
-  }
-  Object.entries(counts).forEach(([id, c]) => apply(id, c));
-  for (const n of seen) await dir.removeEntry(n).catch(() => {});
-  return seen.length;
-}
 
 function AppProvider({ children }) {
   const [state, dispatch] = useReducer(reducer, initialState);
   const [isDbLoading, setIsDbLoading] = useState(true);
-  const [folder, setFolder] = useState(null);
-  const [folderStatus, setFolderStatus] = useState('loading'); // loading | none | needs-reconnect | connected
+  const [authStatus, setAuthStatus] = useState('loading'); // loading | unconfigured | signed-out | error | connected
+  const [authError, setAuthError] = useState('');
+  const [userEmail, setUserEmail] = useState('');
   const saveTimer = useRef(null);
-  const writeQueue = useRef(Promise.resolve()); // db.json 쓰기를 한 줄로 세워서 동시에 쓰다 깨지지 않게
+  const writeQueue = useRef(Promise.resolve()); // 저장을 한 줄로 세워서 동시에 쓰다 꼬이지 않게
   const pendingSave = useRef(null); // 아직 안 쓴 저장 — 창을 닫거나 다른 창으로 가면 바로 씀
   useEffect(() => {
     const flush = () => { if (document.visibilityState === 'hidden' && pendingSave.current) { clearTimeout(saveTimer.current); pendingSave.current(); } };
@@ -225,8 +176,7 @@ function AppProvider({ children }) {
     setTimeout(() => dispatch({ type: 'REMOVE_TOAST', payload: id }), 3000);
   }, []);
 
-  const loadFromFolder = useCallback(async (handle) => {
-    const db = await readDb(handle);
+  const loadFromDb = useCallback((db) => {
     // 예전에 엑셀 숫자 그대로 저장된 생일도 여기서 날짜로 고쳐 읽음(다음 저장 때 고친 값으로 저장됨)
     dispatch({ type: 'SET_STUDENTS', payload: (db.students || []).map(s => ({ ...s, birthday: normalizeBirthday(s.birthday) })) });
     dispatch({ type: 'SET_ANNOUNCEMENTS', payload: db.announcements || [] });
@@ -251,99 +201,69 @@ function AppProvider({ children }) {
     setIsDbLoading(false);
   }, []);
 
-  // 최초 마운트: 저장해둔 폴더가 있는지 확인
+  // 로그인 상태가 바뀔 때마다: 로그인했으면 Firestore에서 데이터를 불러옴
   useEffect(() => {
-    (async () => {
+    if (localStorage.getItem('isAdmin') === 'true') dispatch({ type: 'TOGGLE_ADMIN', payload: true });
+    if (!window.Cloud.configured) { setAuthStatus('unconfigured'); setIsDbLoading(false); return; }
+    return window.Cloud.onUser(async (user) => {
+      if (!user) { setAuthStatus('signed-out'); setUserEmail(''); setIsDbLoading(false); return; }
+      setIsDbLoading(true);
       try {
-        const result = await getActiveFolder();
-        if (!result) { setFolderStatus('none'); setIsDbLoading(false); return; }
-        if (result.needsReconnect) { setFolder(result.handle); setFolderStatus('needs-reconnect'); setIsDbLoading(false); return; }
-        setFolder(result);
-        setFolderStatus('connected');
-        await loadFromFolder(result);
+        const db = await window.Cloud.loadDb();
+        setUserEmail(user.email || '');
+        loadFromDb(db);
+        setAuthStatus('connected');
       } catch (e) {
-        console.error('폴더 연결 확인 중 오류:', e);
-        setFolderStatus('none');
+        console.error('데이터를 불러오지 못했어요:', e);
+        setAuthError(e.code === 'permission-denied' ? '이 계정은 데이터를 볼 수 없어요. firestore.rules 의 이메일을 확인해 주세요.' : e.message);
+        setAuthStatus('error');
         setIsDbLoading(false);
       }
-    })();
+    });
+  }, [loadFromDb]);
 
-    if (localStorage.getItem('isAdmin') === 'true') dispatch({ type: 'TOGGLE_ADMIN', payload: true });
-  }, [loadFromFolder]);
-
-  const connectFolder = async () => {
+  const signIn = async () => {
+    try { await window.Cloud.signIn(); }
+    catch (e) { if (e.code !== 'auth/popup-closed-by-user') showToast(`로그인하지 못했어요: ${e.message}`, 'error'); }
+  };
+  const signOut = async () => {
+    if (pendingSave.current) { clearTimeout(saveTimer.current); pendingSave.current(); await writeQueue.current; }
+    await window.Cloud.signOut();
+  };
+  // 예전 db.json(폴더 버전)을 한 번 가져오기 — 불러온 뒤 자동 저장으로 Firestore에 올라감
+  const importDbJson = async (file) => {
     try {
-      // 폴더를 바꾸기 전에 아직 안 쓴 저장은 지금 폴더에 먼저 씀
-      if (pendingSave.current) { clearTimeout(saveTimer.current); pendingSave.current(); await writeQueue.current; }
-      const handle = await pickFolder();
-      setFolder(handle);
-      setFolderStatus('connected');
-      setIsDbLoading(true);
-      await loadFromFolder(handle);
-    } catch (e) {
-      if (e.name !== 'AbortError') console.error('폴더 선택 오류:', e);
-    }
+      const db = { ...window.LocalStore.DEFAULT_DB, ...JSON.parse(await file.text()) };
+      loadFromDb(db);
+      showToast('db.json을 가져왔어요. 잠시 뒤 자동으로 저장돼요.', 'success');
+    } catch { showToast('db.json을 읽지 못했어요. 파일을 확인해 주세요.', 'error'); }
   };
 
-  const reconnect = async () => {
-    const handle = await reconnectFolder(folder);
-    if (handle) { setFolderStatus('connected'); setIsDbLoading(true); await loadFromFolder(handle); }
-    else showToast('폴더 접근이 거부되었습니다.', 'error');
-  };
-
-  // 교실 서버(server.js)로 학생 폰이 보낸 '활동 완료'를 데이터 폴더의 checks/ 에서 5초마다 가져와 반영하고 지움
-  useEffect(() => {
-    if (isDbLoading || folderStatus !== 'connected' || !folder || typeof folder.getDirectoryHandle !== 'function') return;
-    let alive = true, busy = false;
-    const pull = async () => {
-      if (busy) return; busy = true;
-      try {
-        await pullStudentChecks(folder, (id, submissions) => { if (alive) dispatch({ type: 'UPDATE_ASSIGNMENT_SUBMISSIONS', payload: { id, submissions } }); });
-        await pullStudentVotes(folder, (pollId, counts) => { if (alive) dispatch({ type: 'ADD_POLL_VOTES', payload: { pollId, counts } }); });
-      } catch (e) { console.error('학생 활동 체크 가져오기 오류:', e); }
-      finally { busy = false; }
-    };
-    pull();
-    const t = setInterval(pull, 5000);
-    return () => { alive = false; clearInterval(t); };
-  }, [folder, folderStatus, isDbLoading]);
-
-  // 학생 화면(QR) 공유: 학생에게 보여줄 내용만 골라 Vercel에 자동으로 올림 (내용이 바뀐 경우에만)
+  // 학생 화면(QR) 공유: 학생에게 보여줄 내용만 골라 Firestore에 자동으로 올림 (내용이 바뀐 경우에만)
   const [publishStatus, setPublishStatus] = useState({ state: 'off' });
   const lastPublished = useRef('');
   const publishTimer = useRef(null);
-  const lastPublishAt = useRef(0);
   useEffect(() => {
-    if (isDbLoading || folderStatus !== 'connected') return;
-    const key = (state.settings.studentPublishKey || '').trim();
-    const url = studentApiUrl(state.settings);
-    if (!key || !url) { setPublishStatus({ state: 'off' }); return; }
+    if (isDbLoading || authStatus !== 'connected') return;
     const snap = buildStudentSnapshot(state);
     const json = JSON.stringify(snap);
     if (json === lastPublished.current) return;
     clearTimeout(publishTimer.current);
-    // 올리기는 최소 5분 간격 (칭찬 점수를 여러 번 눌러도 Vercel 무료 한도 '쓰기 2,000회/월'을 넘지 않게)
-    const wait = Math.max(3000, lastPublishAt.current + 5 * 60 * 1000 - Date.now());
     publishTimer.current = setTimeout(async () => {
-      lastPublishAt.current = Date.now();
       try {
-        const res = await fetch(url, { method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-Publish-Key': key }, body: JSON.stringify({ ...snap, updatedAt: new Date().toISOString() }) });
-        if (!res.ok) {
-          const why = { 401: '공유 키가 Vercel에 넣은 값과 달라요', 500: 'Vercel 저장소나 공유 키 설정을 확인해 주세요', 404: '배포 주소를 확인해 주세요' }[res.status] || `오류 ${res.status}`;
-          throw new Error(why);
-        }
+        await window.Cloud.publish({ ...snap, updatedAt: new Date().toISOString() });
         lastPublished.current = json;
         setPublishStatus({ state: 'ok', at: new Date() });
       } catch (e) {
         setPublishStatus(prev => { if (prev.state !== 'error') showToast(`학생 화면에 올리지 못했어요: ${e.message}`, 'error'); return { state: 'error', message: e.message }; });
       }
-    }, wait);
+    }, 5000);
     return () => clearTimeout(publishTimer.current);
-  }, [state.students, state.weeklyPlans, state.ddays, state.announcements, state.quickLinks, state.settings, isDbLoading, folderStatus]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [state.students, state.weeklyPlans, state.ddays, state.announcements, state.quickLinks, state.settings, isDbLoading, authStatus]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // 상태가 바뀔 때마다 로컬 폴더에 저장 (디바운스)
+  // 상태가 바뀔 때마다 Firestore에 저장 (디바운스, 바뀐 항목만)
   useEffect(() => {
-    if (isDbLoading || folderStatus !== 'connected' || !folder) return;
+    if (isDbLoading || authStatus !== 'connected') return;
     if (saveTimer.current) clearTimeout(saveTimer.current);
     const save = () => {
       pendingSave.current = null;
@@ -354,13 +274,13 @@ function AppProvider({ children }) {
         settings: state.settings,
       };
       writeQueue.current = writeQueue.current
-        .then(() => writeDb(folder, payload))
-        .catch(err => { console.error('로컬 저장 오류:', err); showToast('저장하지 못했어요. 폴더 연결을 확인해 주세요.', 'error'); });
+        .then(() => window.Cloud.saveDb(payload))
+        .catch(err => { console.error('저장 오류:', err); showToast('저장하지 못했어요. 인터넷 연결과 로그인 상태를 확인해 주세요.', 'error'); });
     };
     pendingSave.current = save;
-    saveTimer.current = setTimeout(save, 400);
+    saveTimer.current = setTimeout(save, 800);
     return () => clearTimeout(saveTimer.current);
-  }, [state, isDbLoading, folderStatus, folder]);
+  }, [state, isDbLoading, authStatus]);
 
   const saveWeeklyPlan = useCallback((weekKey, day, period, subject, content) => {
     dispatch({ type: 'SET_WEEKLY_PLAN', payload: { weekKey, day, period, subject, content } });
@@ -449,15 +369,15 @@ function AppProvider({ children }) {
     addAnnouncement: addAnnouncementFunc, updateAnnouncement: updateAnnouncementFunc, deleteAnnouncement: deleteAnnouncementFunc,
     addPoll: addPollFunc, deletePoll: deletePollFunc,
     login: loginFunc, logout: logoutFunc, publishStatus,
-    changeFolder: connectFolder, folderName: folder?.name,
+    signOut, userEmail, importDbJson,
     isDbLoading, getWeekStart, toISODate,
   };
 
-  if (folderStatus === 'loading') {
+  if (authStatus === 'loading') {
     return <div className="folder-gate"><p>불러오는 중...</p></div>;
   }
-  if (folderStatus !== 'connected') {
-    return <FolderGate status={folderStatus} onConnect={connectFolder} onReconnect={reconnect} />;
+  if (authStatus !== 'connected') {
+    return <LoginGate status={authStatus} error={authError} onSignIn={signIn} />;
   }
 
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;
@@ -469,24 +389,27 @@ function useApp() {
   return ctx;
 }
 
-function FolderGate({ status, onConnect, onReconnect }) {
+function LoginGate({ status, error, onSignIn }) {
   return (
     <div className="folder-gate">
       <div className="folder-gate-card">
-        <div className="folder-gate-icon">📁</div>
-        {status === 'needs-reconnect' ? (
+        <div className="folder-gate-icon">🏫</div>
+        {status === 'unconfigured' ? (
           <>
-            <h2>데이터 폴더 접근이 끊겼습니다</h2>
-            <p>브라우저를 새로 시작하면 보안상 폴더 접근을 다시 허용해야 합니다.</p>
-            <button className="btn btn-primary btn-lg" onClick={onReconnect}>폴더 다시 연결하기</button>
-            <p className="folder-gate-note">폴더를 다른 곳으로 옮겼다면 <button type="button" className="btn btn-secondary" onClick={onConnect}>다른 폴더 선택</button></p>
+            <h2>Firebase 설정이 필요해요</h2>
+            <p><code>firebase-config.js</code> 파일에 내 Firebase 웹 앱 설정값을 붙여 넣고 새로고침해 주세요.</p>
+          </>
+        ) : status === 'error' ? (
+          <>
+            <h2>데이터를 불러오지 못했어요</h2>
+            <p>{error}</p>
+            <button className="btn btn-primary btn-lg" onClick={onSignIn}>다른 계정으로 로그인</button>
           </>
         ) : (
           <>
-            <h2>학급 데이터를 저장할 폴더를 선택해주세요</h2>
-            <p>선택한 폴더 안에 db.json 파일로 모든 데이터가 저장됩니다. 한 번만 선택하면 됩니다.</p>
-            <button className="btn btn-primary btn-lg" onClick={onConnect}>폴더 선택하기</button>
-            <p className="folder-gate-note">⚠️ 크롬 또는 엣지 브라우저에서만 지원됩니다.</p>
+            <h2>학급 대시보드</h2>
+            <p>선생님 구글 계정으로 로그인하세요. 학급 데이터는 내 Firebase에만 저장돼요.</p>
+            <button className="btn btn-primary btn-lg" onClick={onSignIn}>구글로 로그인</button>
           </>
         )}
       </div>
@@ -614,9 +537,82 @@ function Thermometer({ current, goal, reward, isAdmin, onUpdate }) {
 }
 
 /* ===================================================================
+   SchoolSetupModal — 학교·학급·교사 이름 (처음 실행 때 자동으로 뜸, 설정에서 다시 열 수 있음)
+   =================================================================== */
+function SchoolSetupModal({ onClose }) {
+  const { state, updateSettings, showToast } = useApp();
+  const s = state.settings;
+  const [schoolName, setSchoolName] = useState(s.schoolName || '');
+  const [grade, setGrade] = useState(s.grade || '');
+  const [classNo, setClassNo] = useState(s.classNo || '');
+  const [teacherName, setTeacherName] = useState(s.teacherName || '');
+  const [codes, setCodes] = useState({ atpt: s.neisAtpt || '', schul: s.neisSchul || '' });
+  const [results, setResults] = useState(null);
+  const [searching, setSearching] = useState(false);
+
+  // 학교 이름을 입력하면 NEIS에서 자동으로 찾아 급식·학사일정 코드를 연결 (이름이 정확히 같거나 후보가 하나뿐이면 바로 연결)
+  useEffect(() => {
+    const q = schoolName.trim();
+    if (codes.schul || q.length < 2) { setResults(null); return; }
+    let alive = true;
+    const t = setTimeout(async () => {
+      setSearching(true);
+      try {
+        const list = await window.NeisApi.findSchool(q);
+        if (!alive) return;
+        const hit = list.find(r => r.name === q) || (list.length === 1 ? list[0] : null);
+        if (hit) { setSchoolName(hit.name); setCodes({ atpt: hit.atpt, schul: hit.schul }); setResults(null); }
+        else setResults(list);
+      } catch { if (alive) setResults(null); }
+      if (alive) setSearching(false);
+    }, 600);
+    return () => { alive = false; clearTimeout(t); };
+  }, [schoolName, codes.schul]);
+  const pick = (r) => { setSchoolName(r.name); setCodes({ atpt: r.atpt, schul: r.schul }); setResults(null); };
+  const save = () => {
+    if (!schoolName.trim() || !teacherName.trim()) { showToast('학교 이름과 교사 이름을 입력해 주세요.', 'error'); return; }
+    updateSettings({ ...s, schoolName: schoolName.trim(), grade: grade.trim(), classNo: classNo.trim(), teacherName: teacherName.trim(), neisAtpt: codes.atpt, neisSchul: codes.schul });
+    showToast('학교 정보가 저장되었습니다.', 'success');
+    onClose();
+  };
+  const row = { display: 'flex', gap: '0.5rem' };
+
+  return (
+    <div className="modal-overlay" {...overlayClose(onClose)}>
+      <div className="modal-content" onClick={e => e.stopPropagation()} style={{ maxWidth: '420px' }}>
+        <div className="modal-header"><h3>🏫 학교 정보</h3><button type="button" className="close-btn" aria-label="닫기" onClick={onClose}>×</button></div>
+        <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+          <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', margin: 0 }}>화면 위쪽과 학생 화면에 표시돼요. 나중에 설정(⚙️)에서 바꿀 수 있어요.</p>
+          <div>
+            <label htmlFor="sch-name" style={{ display: 'block', marginBottom: '0.4rem', fontSize: '0.9rem' }}>학교 이름</label>
+            <input id="sch-name" className="form-input" placeholder="예: 행복초등학교" value={schoolName} onChange={e => { setSchoolName(e.target.value); setCodes({ atpt: '', schul: '' }); }} autoFocus />
+            {codes.schul && <small style={{ color: 'var(--text-secondary)' }}>✓ 급식·학사일정 자동 연결됨</small>}
+            {!codes.schul && searching && <small style={{ color: 'var(--text-secondary)' }}>학교를 찾는 중…</small>}
+            {results && (results.length === 0
+              ? <small style={{ color: 'var(--text-secondary)' }}>학교를 찾지 못했어요. 정확한 학교 이름(예: ○○초등학교)을 입력해 주세요.</small>
+              : <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', marginTop: '0.4rem', maxHeight: '160px', overflowY: 'auto' }}>
+                  {results.map(r => <button type="button" key={r.schul} className="btn" style={{ textAlign: 'left' }} onClick={() => pick(r)}>{r.name}<small style={{ display: 'block', opacity: 0.7 }}>{r.addr}</small></button>)}
+                </div>)}
+          </div>
+          <div style={row}>
+            <input className="form-input" aria-label="학년" placeholder="학년 (예: 4)" inputMode="numeric" value={grade} onChange={e => setGrade(e.target.value)} />
+            <input className="form-input" aria-label="반" placeholder="반 (예: 2)" inputMode="numeric" value={classNo} onChange={e => setClassNo(e.target.value)} />
+          </div>
+          <div>
+            <label htmlFor="sch-teacher" style={{ display: 'block', marginBottom: '0.4rem', fontSize: '0.9rem' }}>교사 이름</label>
+            <input id="sch-teacher" className="form-input" placeholder="예: 홍길동" value={teacherName} onChange={e => setTeacherName(e.target.value)} onKeyDown={e => e.key === 'Enter' && save()} />
+          </div>
+        </div>
+        <div className="modal-footer"><button type="button" className="btn btn-primary" style={{ width: '100%' }} onClick={save}>저장</button></div>
+      </div>
+    </div>
+  );
+}
+
+/* ===================================================================
    AdminSettingsModal (캘린더 ID + Gemini 키)
    =================================================================== */
-function AdminSettingsModal({ onClose }) {
+function AdminSettingsModal({ onClose, onEditSchool }) {
   const { state, updateSettings, showToast } = useApp();
   const { settings } = state;
   const [calendarId1, setCalendarId1] = useState(settings.calendarId1 || '');
@@ -624,15 +620,12 @@ function AdminSettingsModal({ onClose }) {
   const [calendarId3, setCalendarId3] = useState(settings.calendarId3 || '');
   const [geminiApiKey, setGeminiApiKey] = useState(settings.geminiApiKey || '');
   const [googleApiKey, setGoogleApiKey] = useState(settings.googleApiKey || '');
-  const [studentPublishKey, setStudentPublishKey] = useState(settings.studentPublishKey || '');
-  const [studentSiteUrl, setStudentSiteUrl] = useState(settings.studentSiteUrl || '');
-  const { publishStatus, changeFolder, folderName } = useApp();
-  const isFile = location.protocol === 'file:';
-  const shareUrl = studentPageUrl({ studentSiteUrl });
+  const { publishStatus, signOut, userEmail, importDbJson } = useApp();
+  const shareUrl = studentPageUrl();
   const copyShare = () => { navigator.clipboard?.writeText(shareUrl).then(() => showToast('학생용 주소를 복사했어요.', 'success'), () => showToast('복사하지 못했어요. 주소를 직접 선택해 복사해 주세요.', 'error')); };
 
   const handleSave = () => {
-    updateSettings({ ...settings, calendarId1, calendarId2, calendarId3, geminiApiKey, googleApiKey: googleApiKey.trim(), studentPublishKey: studentPublishKey.trim(), studentSiteUrl: studentSiteUrl.trim() });
+    updateSettings({ ...settings, calendarId1, calendarId2, calendarId3, geminiApiKey, googleApiKey: googleApiKey.trim() });
     showToast('설정이 저장되었습니다.', 'success');
     onClose();
   };
@@ -643,13 +636,18 @@ function AdminSettingsModal({ onClose }) {
         <div className="settings-modal-header"><h3>⚙️ 관리자 설정</h3><button className="settings-close-btn" onClick={onClose}>×</button></div>
         <div className="settings-modal-body">
           <div className="settings-form-group">
-            <label>📁 데이터 폴더</label>
-            <div className="share-link"><code>{folderName || '(연결 안 됨)'}</code><button type="button" className="chip-btn" onClick={() => { onClose(); changeFolder(); }}>다른 폴더 선택</button></div>
-            <small className="settings-help-text">db.json이 들어 있는 폴더를 고르세요. 빈 폴더를 고르면 새 db.json이 만들어지고, 원래 폴더의 데이터는 그대로 남아요.</small>
+            <label>☁️ 로그인 계정</label>
+            <div className="share-link"><code>{userEmail || '(알 수 없음)'}</code><button type="button" className="chip-btn" onClick={() => { onClose(); signOut(); }}>로그아웃</button></div>
+            <small className="settings-help-text">데이터는 내 Firebase(Firestore)에 저장돼요. 예전 폴더 버전의 db.json이 있다면 한 번 가져올 수 있어요.</small>
+            <input type="file" accept=".json,application/json" aria-label="db.json 가져오기" style={{ marginTop: '6px' }} onChange={e => { const f = e.target.files[0]; if (f) { importDbJson(f); onClose(); } }} />
           </div>
           <div className="settings-form-group">
             <label>📅 구글 캘린더 ID 1 (필수)</label>
             <input type="text" className="settings-form-input" placeholder="예: ...@group.calendar.google.com" value={calendarId1} onChange={e => setCalendarId1(e.target.value)} />
+          </div>
+          <div className="settings-form-group">
+            <label>🏫 학교·교사 정보</label>
+            <button type="button" className="btn" onClick={onEditSchool}>{settings.schoolName ? `${settings.schoolName} · ${settings.teacherName} (수정)` : '입력하기'}</button>
           </div>
           <div className="settings-form-group">
             <label>📅 구글 캘린더 ID 2 (선택)</label>
@@ -666,20 +664,18 @@ function AdminSettingsModal({ onClose }) {
             <small className="settings-help-text">Google Cloud 콘솔에서 Calendar API를 켜고 만든 API 키를 넣으면, 위 달력들의 일정이 주간 일정 표의 해당 교시에 함께 나옵니다. 달력이 ‘공개’로 공유되어 있어야 읽을 수 있어요.</small>
           </div>
           <div className="settings-form-group">
-            <label htmlFor="student-publish-key">학생 화면 공유 키 (QR로 학생에게 보여주기)</label>
-            <input id="student-publish-key" type="password" className="settings-form-input" placeholder="Vercel에 넣은 STUDENT_PUBLISH_KEY 와 같은 값" value={studentPublishKey} onChange={e => setStudentPublishKey(e.target.value)} />
-            {isFile && <input aria-label="배포 주소" type="url" className="settings-form-input" style={{ marginTop: '6px' }} placeholder="배포 주소 (예: https://…vercel.app)" value={studentSiteUrl} onChange={e => setStudentSiteUrl(e.target.value)} />}
+            <label>학생 화면 (QR로 학생에게 보여주기)</label>
             <small className="settings-help-text">
-              키를 넣으면 시간표·공지·D-Day·온도계·칭찬 랭킹·바로가기가 바뀔 때마다 학생 화면에 자동으로 올라가요. 전화번호·알레르기·생일·출결은 올라가지 않아요.
+              시간표·공지·D-Day·온도계·칭찬 랭킹·바로가기가 바뀔 때마다 학생 화면에 자동으로 올라가요. 전화번호·알레르기·생일·출결은 올라가지 않아요.
               {publishStatus?.state === 'ok' && ` · 마지막으로 올림 ${publishStatus.at.toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' })}`}
               {publishStatus?.state === 'error' && ` · 올리지 못함: ${publishStatus.message}`}
             </small>
-            {shareUrl && <div className="share-link"><code>{shareUrl}</code><button type="button" className="chip-btn" onClick={copyShare}>주소 복사</button></div>}
+            <div className="share-link"><code>{shareUrl}</code><button type="button" className="chip-btn" onClick={copyShare}>주소 복사</button></div>
           </div>
           <div className="settings-form-group">
             <label>✨ Gemini API 키</label>
             <input type="password" className="settings-form-input" placeholder="AI 종합의견 생성에 사용됩니다" value={geminiApiKey} onChange={e => setGeminiApiKey(e.target.value)} />
-            <small className="settings-help-text">서버가 없어서 이 키는 선택한 데이터 폴더의 db.json에 그대로 저장됩니다. 이 컴퓨터를 다른 사람과 같이 쓴다면 주의하세요.</small>
+            <small className="settings-help-text">이 키는 내 Firestore(선생님 계정만 읽을 수 있음)에 저장돼요.</small>
           </div>
         </div>
         <div className="settings-modal-footer">
@@ -833,6 +829,10 @@ function Layout({ pathname, children }) {
   const [passwordInput, setPasswordInput] = useState('');
   const { state, login, logout, updateSettings } = useApp();
   const { isAdmin, settings } = state;
+  const schoolLabel = classLabel(settings);
+  const [skipSetup, setSkipSetup] = useState(false);
+  const [showSchool, setShowSchool] = useState(false);
+  window.NeisApi.setSchool(settings.neisAtpt, settings.neisSchul); // 급식 조회가 학교 코드를 알도록 (같은 값이면 무해)
 
   // 메뉴 순서: settings.navOrder(경로 목록) 순서대로, 모르는 메뉴는 뒤에 붙임
   const navItems = useMemo(() => {
@@ -887,8 +887,8 @@ function Layout({ pathname, children }) {
       <aside className={`sidebar ${collapsed ? 'collapsed' : ''} ${sidebarOpen ? 'open' : ''}`}>
         <div className="sidebar-header">
           <div className="sidebar-logo">
-            <span className="logo-mark">4·2</span>
-            <div className="logo-text"><h1>하남중앙초등학교</h1><span className="logo-sub">4학년 2반 · 김대붕 선생님</span></div>
+            <span className="logo-mark">{schoolLabel.mark || '🏫'}</span>
+            <div className="logo-text"><h1>{schoolLabel.school || '우리 학교'}</h1><span className="logo-sub">{[schoolLabel.klass, schoolLabel.teacher].filter(Boolean).join(' · ') || '학교 정보를 입력해 주세요'}</span></div>
           </div>
           <button type="button" className="sidebar-toggle" aria-label={collapsed ? '메뉴 펼치기' : '메뉴 접기'} onClick={() => { setCollapsed(!collapsed); setSidebarOpen(false); }}><Icon name="chevron" size={18} /></button>
         </div>
@@ -970,7 +970,8 @@ function Layout({ pathname, children }) {
         </div>
       )}
 
-      {showSettings && isAdmin && <AdminSettingsModal onClose={() => setShowSettings(false)} />}
+      {showSettings && isAdmin && <AdminSettingsModal onClose={() => setShowSettings(false)} onEditSchool={() => setShowSchool(true)} />}
+      {(showSchool || (!settings.schoolName && !skipSetup)) && <SchoolSetupModal onClose={() => { setShowSchool(false); setSkipSetup(true); }} />}
     </div>
   );
 }
@@ -1199,7 +1200,7 @@ function DashboardPage() {
     (async () => { setHoliday(await fetchSchoolHoliday()); })();
     const t = setInterval(() => setNow(new Date()), 30000);
     return () => clearInterval(t);
-  }, []);
+  }, [settings.neisSchul]); // 학교를 바꾸면 급식을 다시 불러옴
   useEffect(() => { if (!isAdmin) setEditingLayout(false); }, [isAdmin]);
 
   const today = now;
@@ -2878,7 +2879,7 @@ function AppShell() {
 
 /* ===================================================================
    StudentApp — QR로 들어온 학생용 읽기 전용 화면 (?student)
-   폴더 연결 없이 /api/student 에 선생님이 올린 내용만 보여줌. 급식은 NEIS에서 바로 가져옴
+   로그인 없이 Firestore public/snapshot 에 선생님이 올린 내용만 읽어서 보여줌. 급식은 NEIS에서 바로 가져옴
    =================================================================== */
 function StudentApp() {
   const [data, setData] = useState(null);
@@ -2886,40 +2887,40 @@ function StudentApp() {
   const [lunch, setLunch] = useState(undefined);
   const [now, setNow] = useState(() => new Date());
   const hasData = useRef(false);
-  const reload = useRef(() => {});
   const [stuTab, setStuTab] = useState(() => (location.hash || '').slice(1) || 'today');
   useEffect(() => {
     const onHash = () => setStuTab((location.hash || '').slice(1) || 'today');
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
-  // 활동 완료 체크 (교실 서버에서만): 고른 학생, 보낸 체크, 안내 문구
-  const [pick, setPick] = useState(null); // { actId, sid }
-  const [openPast, setOpenPast] = useState(null);
-  const [sentDone, setSentDone] = useState({});
-  const [sending, setSending] = useState(false);
-  const [actMsg, setActMsg] = useState({});
-
   useEffect(() => {
     let alive = true;
-    const load = reload.current = async () => {
+    const load = async () => {
       try {
-        const res = await fetch(STUDENT_API_PATH, { cache: 'no-store' });
-        if (res.status === 404) { if (alive && !hasData.current) setProblem('아직 선생님이 학생 화면을 올리지 않았어요.'); return; }
-        if (!res.ok) throw new Error(String(res.status));
-        const j = await res.json();
+        if (!window.Cloud.configured) { if (alive) setProblem('Firebase 설정(firebase-config.js)이 아직 안 되어 있어요.'); return; }
+        const j = await window.Cloud.getSnapshot();
+        if (!j) { if (alive && !hasData.current) setProblem('아직 선생님이 학생 화면을 올리지 않았어요.'); return; }
         if (alive) { hasData.current = true; setData(j); setProblem(''); }
       } catch (e) {
         if (alive && !hasData.current) setProblem('내용을 불러오지 못했어요. 인터넷 연결을 확인하고 새로고침해 주세요.');
       }
     };
     load();
-    fetchTodayLunch().then(l => { if (alive) setLunch(l); });
     const t = setInterval(() => { load(); setNow(new Date()); }, 30000);
     return () => { alive = false; clearInterval(t); };
   }, []);
 
-  const label = data?.label || CLASS_LABEL;
+  // 급식은 선생님이 설정한 학교 코드가 학생 화면 데이터에 실려 온 뒤에 찾음
+  const stuSchul = data?.label?.schul;
+  useEffect(() => {
+    if (!stuSchul) return;
+    let alive = true;
+    window.NeisApi.setSchool(data.label.atpt, stuSchul);
+    fetchTodayLunch().then(l => { if (alive) setLunch(l); });
+    return () => { alive = false; };
+  }, [stuSchul]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const label = data?.label || classLabel();
   const dayName = getDayName(now);
   const nowMin = now.getHours() * 60 + now.getMinutes();
   const weekKey = toISODate(getWeekStart(now));
@@ -2941,93 +2942,6 @@ function StudentApp() {
   const typeLabel = { important: '중요', newsletter: '통신문', general: '일반' };
   const shortDate = (iso) => { const d = new Date(iso); return `${d.getMonth() + 1}월 ${d.getDate()}일 ${getDayName(d)}요일`; };
 
-  // 투표/설문: 고른 항목, 이 폰에서 낸 표(새로고침해도 기억), 안내 문구
-  const readVoted = () => { try { return JSON.parse(localStorage.getItem('stuVoted') || '{}'); } catch { return {}; } };
-  const [pollPick, setPollPick] = useState({});
-  const [voted, setVoted] = useState(readVoted);
-  const [pollMsg, setPollMsg] = useState({});
-  const [voting, setVoting] = useState(null);
-  const sendVote = async (p) => {
-    const option = pollPick[p.id];
-    if (!Number.isInteger(option)) return;
-    setVoting(p.id); setPollMsg(m => ({ ...m, [p.id]: '' }));
-    try {
-      const res = await fetch('/api/student/vote', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pollId: p.id, option }) });
-      const err = res.ok ? null : (await res.json().catch(() => ({}))).error;
-      if (res.ok || err === 'already_voted') {
-        const next = { ...readVoted(), [p.id]: res.ok ? option : true };
-        try { localStorage.setItem('stuVoted', JSON.stringify(next)); } catch {}
-        setVoted(next);
-        setPollMsg(m => ({ ...m, [p.id]: res.ok ? '투표했어요! 친구들 표도 30초마다 새로 반영돼요.' : '이 폰으로는 이미 투표했어요.' }));
-        reload.current();
-      } else if (err === 'poll_closed') {
-        setPollMsg(m => ({ ...m, [p.id]: '이 투표는 끝났어요.' })); reload.current();
-      } else throw new Error(err || String(res.status));
-    } catch {
-      setPollMsg(m => ({ ...m, [p.id]: '투표를 보내지 못했어요. 잠시 뒤 다시 눌러 주세요.' }));
-    } finally { setVoting(null); }
-  };
-
-  const act = data?.canCheck ? data.activity : null;
-  const pastActs = data?.canCheck ? (data.activities || []).slice(1) : [];
-  const roster = data?.roster || [];
-  const checker = lunchChecker(roster); // 명단은 교실 서버에서만 와서 Vercel 학생 화면에는 안 나옴
-  const doneOf = (a) => new Set([...(a?.done || []), ...(a ? Object.keys(sentDone[a.id] || {}) : [])]);
-  const setMsgFor = (id, m) => setActMsg(prev => ({ ...prev, [id]: m }));
-  const sendDone = async (a) => {
-    const picked = pick && pick.actId === a.id ? roster.find(s => s.id === pick.sid) : null;
-    if (!picked) return;
-    setSending(true); setMsgFor(a.id, '');
-    try {
-      const res = await fetch('/api/student/check', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ activityId: a.id, studentId: picked.id }) });
-      if (res.status === 409) { setMsgFor(a.id, '선생님이 이 활동을 지웠어요.'); setPick(null); reload.current(); return; }
-      if (!res.ok) throw new Error(String(res.status));
-      setSentDone(prev => ({ ...prev, [a.id]: { ...(prev[a.id] || {}), [picked.id]: true } }));
-      setMsgFor(a.id, `${picked.name} 학생, 완료를 선생님께 보냈어요.`);
-      setPick(null);
-    } catch {
-      setMsgFor(a.id, '보내지 못했어요. 잠시 뒤 다시 눌러 주세요.');
-    } finally { setSending(false); }
-  };
-  // 활동 하나의 완료 체크 화면 (오늘의 활동, 펼친 지난 활동이 함께 씀)
-  const renderActBody = (a) => {
-    const done = doneOf(a);
-    const pct = roster.length ? Math.round((done.size / roster.length) * 100) : 0;
-    const picked = pick && pick.actId === a.id ? roster.find(s => s.id === pick.sid) : null;
-    return (
-      <>
-        <div className="lrn-track" role="progressbar" aria-label="완료율" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}><span style={{ width: `${pct}%` }} className={pct === 100 ? 'is-done' : ''} /></div>
-        <p className="lrn-hint">활동을 끝냈으면 <strong>내 이름</strong>을 눌러 알려 주세요. 잘못 눌렀다면 선생님께 말해 주세요.</p>
-        {picked && (
-          <div className="stu-confirm" role="alertdialog" aria-labelledby={`stu-confirm-${a.id}`}>
-            <p id={`stu-confirm-${a.id}`}><strong className="num">{picked.number}</strong>번 <strong>{picked.name}</strong>, 활동을 끝냈나요?</p>
-            <div className="stu-confirm-actions">
-              <button type="button" className="btn btn-secondary" onClick={() => setPick(null)} disabled={sending}>아니에요</button>
-              <button type="button" className="btn btn-primary" onClick={() => sendDone(a)} disabled={sending}>{sending ? '보내는 중…' : '네, 끝냈어요'}</button>
-            </div>
-          </div>
-        )}
-        {actMsg[a.id] && <p className="stu-act-msg" role="status">{actMsg[a.id]}</p>}
-        <ul className="lrn-grid stu-act-grid">
-          {roster.map(s => {
-            const isDone = done.has(s.id);
-            const isPicked = pick && pick.actId === a.id && pick.sid === s.id;
-            return (
-              <li key={s.id}>
-                <button type="button" aria-pressed={isDone} disabled={isDone} className={`lrn-student ${isDone ? 'is-done' : ''} ${isPicked ? 'is-picked' : ''}`} onClick={() => { setMsgFor(a.id, ''); setPick({ actId: a.id, sid: s.id }); }}>
-                  <span className="att-box" />
-                  <span className="att-no num">{s.number}</span>
-                  <span className="lrn-name">{s.name}</span>
-                </button>
-              </li>
-            );
-          })}
-        </ul>
-      </>
-    );
-  };
-  const doneSet = doneOf(act);
-
   const ddayCard = ddays.length > 0 ? (
         <section className="wcard" aria-label="다가오는 날">
           <div className="wcard-head"><h2 className="wcard-title">다가오는 날</h2></div>
@@ -3047,20 +2961,20 @@ function StudentApp() {
   // 탭: 주소 끝 #today / #act / #notice / #class / #links 로도 바로 열 수 있음
   const STU_TABS = [
     { key: 'today', label: '오늘', icon: 'calendar' },
-    { key: 'act', label: '활동', icon: 'learning', badge: (act && act.done.length < roster.length ? 1 : 0) + (data?.polls || []).filter(p => !p.myVote && voted[p.id] === undefined).length },
+    { key: 'act', label: '투표', icon: 'learning' },
     { key: 'notice', label: '공지', icon: 'weekly' },
     { key: 'class', label: '우리 반', icon: 'students' },
     { key: 'links', label: '바로가기', icon: 'links' },
   ];
   const tab = STU_TABS.some(t => t.key === stuTab) ? stuTab : 'today';
   const goTab = (k) => { setStuTab(k); try { history.replaceState(null, '', '#' + k); } catch {} window.scrollTo(0, 0); };
-  const hasAct = !!act || (data?.polls?.length || 0) > 0;
+  const hasPolls = (data?.polls?.length || 0) > 0;
 
   return (
     <div className="stu has-tabs">
       <header className="stu-top">
-        <span className="logo-mark">4·2</span>
-        <div className="stu-who"><strong>{label.school}</strong><span>{label.klass} · {label.teacher}</span></div>
+        <span className="logo-mark">{label.mark || '🏫'}</span>
+        <div className="stu-who"><strong>{label.school}</strong><span>{[label.klass, label.teacher].filter(Boolean).join(' · ')}</span></div>
       </header>
       <div className="stu-hero">
         <WeatherStrip today={now} />
@@ -3075,93 +2989,35 @@ function StudentApp() {
           <button key={t.key} type="button" className={'stu-tab' + (tab === t.key ? ' is-on' : '')} aria-current={tab === t.key ? 'page' : undefined} onClick={() => goTab(t.key)}>
             <Icon name={t.icon} size={22} />
             <span>{t.label}</span>
-            {t.badge > 0 && <span className="stu-tab-dot" aria-label="새 활동이나 투표가 있어요" />}
           </button>
         ))}
       </nav>
 
-      {tab === 'act' && act && (
-        <section className="wcard stu-act" aria-label="오늘의 활동">
-          <div className="wcard-head">
-            <h2 className="wcard-title">오늘의 활동</h2>
-            <span className="wcard-meta"><strong className="num lrn-done">{doneSet.size}</strong> / <span className="num">{roster.length}</span>명 완료</span>
-          </div>
-          <div className="wcard-body">
-            <div className="stu-act-title"><span className={`lrn-type ${typeClass(act.type)}`}>{act.type}</span><strong>{act.title}</strong></div>
-            {renderActBody(act)}
-          </div>
-        </section>
-      )}
-
-      {tab === 'act' && pastActs.length > 0 && (
-        <section className="wcard stu-past" aria-label="지난 활동">
-          <div className="wcard-head"><h2 className="wcard-title">지난 활동</h2><span className="wcard-meta"><span className="num">{pastActs.length}</span>개</span></div>
-          <div className="wcard-body">
-            <ul className="stu-past-list">
-              {pastActs.map(a => {
-                const done = doneOf(a);
-                const pct = roster.length ? Math.round((done.size / roster.length) * 100) : 0;
-                const isOpen = openPast === a.id;
-                return (
-                  <li key={a.id} className={`stu-past-item ${isOpen ? 'is-open' : ''}`}>
-                    <button type="button" className="stu-past-row" aria-expanded={isOpen} onClick={() => { setPick(null); setOpenPast(isOpen ? null : a.id); }}>
-                      <span className={`lrn-type ${typeClass(a.type)}`}>{a.type}</span>
-                      <span className="stu-past-text"><strong>{a.title}</strong><span className="num">{a.date ? a.date.slice(5).replace('-', '/') : ''} · {done.size}/{roster.length}명 완료</span></span>
-                      <span className="stu-past-bar"><span style={{ width: `${pct}%` }} className={pct === 100 ? 'is-done' : ''} /></span>
-                      <span className="stu-past-chev" aria-hidden="true"><Icon name="chevron" size={16} /></span>
-                    </button>
-                    {isOpen && <div className="stu-past-body">{renderActBody(a)}</div>}
-                  </li>
-                );
-              })}
-            </ul>
-          </div>
-        </section>
-      )}
-
       {tab === 'act' && data?.polls?.length > 0 && data.polls.map(p => {
         const total = p.votes.reduce((a, b) => a + b, 0);
-        const done = p.myVote || voted[p.id] !== undefined;
-        const canVote = data.canCheck && !done;
-        const mine = Number.isInteger(voted[p.id]) ? voted[p.id] : null;
         return (
           <section key={p.id} className="wcard stu-poll" aria-label={`투표: ${p.question}`}>
             <div className="wcard-head"><h2 className="wcard-title">투표</h2><span className="wcard-meta">총 <strong className="num">{total}</strong>표</span></div>
             <div className="wcard-body">
               <p className="stu-poll-q">{p.question}</p>
-              {canVote ? (
-                <>
-                  <div className="stu-poll-opts" role="radiogroup" aria-label={p.question}>
-                    {p.options.map((o, i) => (
-                      <button key={i} type="button" role="radio" aria-checked={pollPick[p.id] === i} className={`stu-poll-opt ${pollPick[p.id] === i ? 'is-picked' : ''}`} onClick={() => setPollPick(m => ({ ...m, [p.id]: i }))}>
-                        <span className="stu-poll-dot" aria-hidden="true" />{o}
-                      </button>
-                    ))}
-                  </div>
-                  <button type="button" className="btn btn-primary stu-poll-send" disabled={!Number.isInteger(pollPick[p.id]) || voting === p.id} onClick={() => sendVote(p)}>{voting === p.id ? '보내는 중…' : '투표하기'}</button>
-                </>
-              ) : (
                 <ul className="stu-poll-results">
                   {p.options.map((o, i) => {
                     const pct = total ? Math.round((p.votes[i] / total) * 100) : 0;
                     return (
-                      <li key={i} className={mine === i ? 'is-mine' : ''}>
-                        <span className="stu-poll-label">{o}{mine === i && <em> · 내 선택</em>}</span>
+                      <li key={i}>
+                        <span className="stu-poll-label">{o}</span>
                         <span className="stu-poll-num num">{p.votes[i]}표</span>
                         <span className="stu-poll-bar"><span style={{ width: `${pct}%` }} /></span>
                       </li>
                     );
                   })}
                 </ul>
-              )}
-              {!data.canCheck && !done && <p className="lrn-hint">투표는 교실 Wi-Fi에서 할 수 있어요.</p>}
-              {pollMsg[p.id] && <p className="stu-act-msg" role="status">{pollMsg[p.id]}</p>}
             </div>
           </section>
         );
       })}
 
-      {tab === 'act' && data && !hasAct && <div className="stu-msg">지금은 할 활동이나 투표가 없어요.</div>}
+      {tab === 'act' && data && !hasPolls && <div className="stu-msg">지금은 진행 중인 투표가 없어요.</div>}
 
       {tab === 'today' && data && (<>
         <section className="wcard" aria-label="오늘의 시간표">
@@ -3182,7 +3038,7 @@ function StudentApp() {
       </>)}
 
       {tab === 'today' && <section className="wcard" aria-label="오늘의 급식">
-        <div className="wcard-head"><h2 className="wcard-title">오늘의 급식</h2>{checker && <span className="lunch-check">급식 검사: <strong>{checker.name}</strong></span>}{lunch?.calories && <span className="wcard-meta num">{lunch.calories}</span>}</div>
+        <div className="wcard-head"><h2 className="wcard-title">오늘의 급식</h2>{lunch?.calories && <span className="wcard-meta num">{lunch.calories}</span>}</div>
         <div className="wcard-body">
           {lunch === undefined ? <div className="wcard-empty">식단표를 불러오는 중이에요…</div>
             : lunchItems.length ? <ul className="lunch-list">{lunchItems.map((m, i) => <li key={i}>{m}</li>)}</ul>

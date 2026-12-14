@@ -43,13 +43,6 @@ const {
   downloadStudentTemplate,
   parseStudentExcel
 } = window.ExcelApi;
-const {
-  pickFolder,
-  getActiveFolder,
-  reconnectFolder,
-  readDb,
-  writeDb
-} = window.LocalStore;
 
 /* ===================================================================
    AppContext (서버 대신 로컬 폴더에 읽고 쓰는 버전)
@@ -300,14 +293,6 @@ function reducer(state, action) {
         ...state,
         polls: action.payload
       };
-    case 'ADD_POLL_VOTES':
-      return {
-        ...state,
-        polls: state.polls.map(p => String(p.id) === String(action.payload.pollId) ? {
-          ...p,
-          votes: p.options.map((_, i) => ((p.votes || [])[i] || 0) + (action.payload.counts[i] || 0))
-        } : p)
-      };
     case 'VOTE_POLL':
       return {
         ...state,
@@ -469,87 +454,26 @@ function reducer(state, action) {
 }
 
 /* ===================================================================
-   학생 화면(QR) 공유 — 선생님 앱이 올리는 공개 스냅샷
+   학생 화면(QR) 공유 — 선생님 앱이 Firestore(public/snapshot)에 올리는 공개 스냅샷
    전화번호·알레르기·생일·출결·기록·비밀번호·API 키는 절대 넣지 않음 (아래에 적은 항목만 골라 담음)
    =================================================================== */
-const CLASS_LABEL = window.StudentSnapshot.CLASS_LABEL;
-const STUDENT_API_PATH = '/api/student';
-
-// 배포된 주소에서 열면 같은 사이트의 API, 파일(file://)로 열면 설정에 넣은 배포 주소의 API
-function studentApiUrl(settings) {
-  if (location.protocol !== 'file:') return STUDENT_API_PATH;
-  const base = (settings?.studentSiteUrl || '').trim().replace(/\/+$/, '');
-  return /^https:\/\//.test(base) ? base + STUDENT_API_PATH : '';
-}
-function studentPageUrl(settings) {
-  if (location.protocol !== 'file:') return `${location.origin}${location.pathname}?student`;
-  const base = (settings?.studentSiteUrl || '').trim().replace(/\/+$/, '');
-  return /^https:\/\//.test(base) ? `${base}/?student` : '';
+const classLabel = window.StudentSnapshot.classLabel;
+function studentPageUrl() {
+  return `${location.origin}${location.pathname}?student`;
 }
 
-// 실제 고르는 규칙은 student-snapshot.js 한 곳에 있음 (교실 서버 server.js 도 같은 함수를 씀)
+// 실제 고르는 규칙은 student-snapshot.js 한 곳에 있음
 const buildStudentSnapshot = state => window.StudentSnapshot.build(state);
-
-// 데이터 폴더의 checks/*.json (교실 서버가 남긴 학생 '활동 완료')을 읽어 apply(활동id, {학생id: 기록}) 로 넘기고 지움
-async function pullStudentChecks(folder, apply) {
-  let dir;
-  try {
-    dir = await folder.getDirectoryHandle('checks');
-  } catch {
-    return 0;
-  }
-  const got = {},
-    seen = [];
-  for await (const [name, h] of dir.entries()) {
-    if (h.kind !== 'file' || !name.endsWith('.json')) continue;
-    try {
-      const c = JSON.parse(await (await h.getFile()).text());
-      if (c.activityId && c.studentId) (got[c.activityId] = got[c.activityId] || {})[c.studentId] = {
-        timestamp: c.at || new Date().toISOString(),
-        by: 'student'
-      };
-    } catch {/* 깨진 파일은 그냥 지움 */}
-    seen.push(name);
-  }
-  Object.entries(got).forEach(([id, submissions]) => apply(id, submissions));
-  for (const n of seen) await dir.removeEntry(n).catch(() => {});
-  return seen.length;
-}
-
-// 데이터 폴더의 votes/*.json (교실 서버가 남긴 학생 폰 투표)을 투표별로 세어 apply(투표id, [항목별 표 수]) 로 넘기고 지움
-async function pullStudentVotes(folder, apply) {
-  let dir;
-  try {
-    dir = await folder.getDirectoryHandle('votes');
-  } catch {
-    return 0;
-  }
-  const counts = {},
-    seen = [];
-  for await (const [name, h] of dir.entries()) {
-    if (h.kind !== 'file' || !name.endsWith('.json')) continue;
-    try {
-      const v = JSON.parse(await (await h.getFile()).text());
-      if (v.pollId && Number.isInteger(v.option) && v.option >= 0) {
-        const c = counts[v.pollId] = counts[v.pollId] || [];
-        c[v.option] = (c[v.option] || 0) + 1;
-      }
-    } catch {/* 깨진 파일은 그냥 지움 */}
-    seen.push(name);
-  }
-  Object.entries(counts).forEach(([id, c]) => apply(id, c));
-  for (const n of seen) await dir.removeEntry(n).catch(() => {});
-  return seen.length;
-}
 function AppProvider({
   children
 }) {
   const [state, dispatch] = useReducer(reducer, initialState);
   const [isDbLoading, setIsDbLoading] = useState(true);
-  const [folder, setFolder] = useState(null);
-  const [folderStatus, setFolderStatus] = useState('loading'); // loading | none | needs-reconnect | connected
+  const [authStatus, setAuthStatus] = useState('loading'); // loading | unconfigured | signed-out | error | connected
+  const [authError, setAuthError] = useState('');
+  const [userEmail, setUserEmail] = useState('');
   const saveTimer = useRef(null);
-  const writeQueue = useRef(Promise.resolve()); // db.json 쓰기를 한 줄로 세워서 동시에 쓰다 깨지지 않게
+  const writeQueue = useRef(Promise.resolve()); // 저장을 한 줄로 세워서 동시에 쓰다 꼬이지 않게
   const pendingSave = useRef(null); // 아직 안 쓴 저장 — 창을 닫거나 다른 창으로 가면 바로 씀
   useEffect(() => {
     const flush = () => {
@@ -580,8 +504,7 @@ function AppProvider({
       payload: id
     }), 3000);
   }, []);
-  const loadFromFolder = useCallback(async handle => {
-    const db = await readDb(handle);
+  const loadFromDb = useCallback(db => {
     // 예전에 엑셀 숫자 그대로 저장된 생일도 여기서 날짜로 고쳐 읽음(다음 저장 때 고친 값으로 저장됨)
     dispatch({
       type: 'SET_STUDENTS',
@@ -651,148 +574,85 @@ function AppProvider({
     setIsDbLoading(false);
   }, []);
 
-  // 최초 마운트: 저장해둔 폴더가 있는지 확인
+  // 로그인 상태가 바뀔 때마다: 로그인했으면 Firestore에서 데이터를 불러옴
   useEffect(() => {
-    (async () => {
-      try {
-        const result = await getActiveFolder();
-        if (!result) {
-          setFolderStatus('none');
-          setIsDbLoading(false);
-          return;
-        }
-        if (result.needsReconnect) {
-          setFolder(result.handle);
-          setFolderStatus('needs-reconnect');
-          setIsDbLoading(false);
-          return;
-        }
-        setFolder(result);
-        setFolderStatus('connected');
-        await loadFromFolder(result);
-      } catch (e) {
-        console.error('폴더 연결 확인 중 오류:', e);
-        setFolderStatus('none');
-        setIsDbLoading(false);
-      }
-    })();
     if (localStorage.getItem('isAdmin') === 'true') dispatch({
       type: 'TOGGLE_ADMIN',
       payload: true
     });
-  }, [loadFromFolder]);
-  const connectFolder = async () => {
-    try {
-      // 폴더를 바꾸기 전에 아직 안 쓴 저장은 지금 폴더에 먼저 씀
-      if (pendingSave.current) {
-        clearTimeout(saveTimer.current);
-        pendingSave.current();
-        await writeQueue.current;
+    if (!window.Cloud.configured) {
+      setAuthStatus('unconfigured');
+      setIsDbLoading(false);
+      return;
+    }
+    return window.Cloud.onUser(async user => {
+      if (!user) {
+        setAuthStatus('signed-out');
+        setUserEmail('');
+        setIsDbLoading(false);
+        return;
       }
-      const handle = await pickFolder();
-      setFolder(handle);
-      setFolderStatus('connected');
       setIsDbLoading(true);
-      await loadFromFolder(handle);
+      try {
+        const db = await window.Cloud.loadDb();
+        setUserEmail(user.email || '');
+        loadFromDb(db);
+        setAuthStatus('connected');
+      } catch (e) {
+        console.error('데이터를 불러오지 못했어요:', e);
+        setAuthError(e.code === 'permission-denied' ? '이 계정은 데이터를 볼 수 없어요. firestore.rules 의 이메일을 확인해 주세요.' : e.message);
+        setAuthStatus('error');
+        setIsDbLoading(false);
+      }
+    });
+  }, [loadFromDb]);
+  const signIn = async () => {
+    try {
+      await window.Cloud.signIn();
     } catch (e) {
-      if (e.name !== 'AbortError') console.error('폴더 선택 오류:', e);
+      if (e.code !== 'auth/popup-closed-by-user') showToast(`로그인하지 못했어요: ${e.message}`, 'error');
     }
   };
-  const reconnect = async () => {
-    const handle = await reconnectFolder(folder);
-    if (handle) {
-      setFolderStatus('connected');
-      setIsDbLoading(true);
-      await loadFromFolder(handle);
-    } else showToast('폴더 접근이 거부되었습니다.', 'error');
+  const signOut = async () => {
+    if (pendingSave.current) {
+      clearTimeout(saveTimer.current);
+      pendingSave.current();
+      await writeQueue.current;
+    }
+    await window.Cloud.signOut();
+  };
+  // 예전 db.json(폴더 버전)을 한 번 가져오기 — 불러온 뒤 자동 저장으로 Firestore에 올라감
+  const importDbJson = async file => {
+    try {
+      const db = {
+        ...window.LocalStore.DEFAULT_DB,
+        ...JSON.parse(await file.text())
+      };
+      loadFromDb(db);
+      showToast('db.json을 가져왔어요. 잠시 뒤 자동으로 저장돼요.', 'success');
+    } catch {
+      showToast('db.json을 읽지 못했어요. 파일을 확인해 주세요.', 'error');
+    }
   };
 
-  // 교실 서버(server.js)로 학생 폰이 보낸 '활동 완료'를 데이터 폴더의 checks/ 에서 5초마다 가져와 반영하고 지움
-  useEffect(() => {
-    if (isDbLoading || folderStatus !== 'connected' || !folder || typeof folder.getDirectoryHandle !== 'function') return;
-    let alive = true,
-      busy = false;
-    const pull = async () => {
-      if (busy) return;
-      busy = true;
-      try {
-        await pullStudentChecks(folder, (id, submissions) => {
-          if (alive) dispatch({
-            type: 'UPDATE_ASSIGNMENT_SUBMISSIONS',
-            payload: {
-              id,
-              submissions
-            }
-          });
-        });
-        await pullStudentVotes(folder, (pollId, counts) => {
-          if (alive) dispatch({
-            type: 'ADD_POLL_VOTES',
-            payload: {
-              pollId,
-              counts
-            }
-          });
-        });
-      } catch (e) {
-        console.error('학생 활동 체크 가져오기 오류:', e);
-      } finally {
-        busy = false;
-      }
-    };
-    pull();
-    const t = setInterval(pull, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
-  }, [folder, folderStatus, isDbLoading]);
-
-  // 학생 화면(QR) 공유: 학생에게 보여줄 내용만 골라 Vercel에 자동으로 올림 (내용이 바뀐 경우에만)
+  // 학생 화면(QR) 공유: 학생에게 보여줄 내용만 골라 Firestore에 자동으로 올림 (내용이 바뀐 경우에만)
   const [publishStatus, setPublishStatus] = useState({
     state: 'off'
   });
   const lastPublished = useRef('');
   const publishTimer = useRef(null);
-  const lastPublishAt = useRef(0);
   useEffect(() => {
-    if (isDbLoading || folderStatus !== 'connected') return;
-    const key = (state.settings.studentPublishKey || '').trim();
-    const url = studentApiUrl(state.settings);
-    if (!key || !url) {
-      setPublishStatus({
-        state: 'off'
-      });
-      return;
-    }
+    if (isDbLoading || authStatus !== 'connected') return;
     const snap = buildStudentSnapshot(state);
     const json = JSON.stringify(snap);
     if (json === lastPublished.current) return;
     clearTimeout(publishTimer.current);
-    // 올리기는 최소 5분 간격 (칭찬 점수를 여러 번 눌러도 Vercel 무료 한도 '쓰기 2,000회/월'을 넘지 않게)
-    const wait = Math.max(3000, lastPublishAt.current + 5 * 60 * 1000 - Date.now());
     publishTimer.current = setTimeout(async () => {
-      lastPublishAt.current = Date.now();
       try {
-        const res = await fetch(url, {
-          method: 'PUT',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Publish-Key': key
-          },
-          body: JSON.stringify({
-            ...snap,
-            updatedAt: new Date().toISOString()
-          })
+        await window.Cloud.publish({
+          ...snap,
+          updatedAt: new Date().toISOString()
         });
-        if (!res.ok) {
-          const why = {
-            401: '공유 키가 Vercel에 넣은 값과 달라요',
-            500: 'Vercel 저장소나 공유 키 설정을 확인해 주세요',
-            404: '배포 주소를 확인해 주세요'
-          }[res.status] || `오류 ${res.status}`;
-          throw new Error(why);
-        }
         lastPublished.current = json;
         setPublishStatus({
           state: 'ok',
@@ -807,13 +667,13 @@ function AppProvider({
           };
         });
       }
-    }, wait);
+    }, 5000);
     return () => clearTimeout(publishTimer.current);
-  }, [state.students, state.weeklyPlans, state.ddays, state.announcements, state.quickLinks, state.settings, isDbLoading, folderStatus]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [state.students, state.weeklyPlans, state.ddays, state.announcements, state.quickLinks, state.settings, isDbLoading, authStatus]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // 상태가 바뀔 때마다 로컬 폴더에 저장 (디바운스)
+  // 상태가 바뀔 때마다 Firestore에 저장 (디바운스, 바뀐 항목만)
   useEffect(() => {
-    if (isDbLoading || folderStatus !== 'connected' || !folder) return;
+    if (isDbLoading || authStatus !== 'connected') return;
     if (saveTimer.current) clearTimeout(saveTimer.current);
     const save = () => {
       pendingSave.current = null;
@@ -831,15 +691,15 @@ function AppProvider({
         pointLog: state.pointLog,
         settings: state.settings
       };
-      writeQueue.current = writeQueue.current.then(() => writeDb(folder, payload)).catch(err => {
-        console.error('로컬 저장 오류:', err);
-        showToast('저장하지 못했어요. 폴더 연결을 확인해 주세요.', 'error');
+      writeQueue.current = writeQueue.current.then(() => window.Cloud.saveDb(payload)).catch(err => {
+        console.error('저장 오류:', err);
+        showToast('저장하지 못했어요. 인터넷 연결과 로그인 상태를 확인해 주세요.', 'error');
       });
     };
     pendingSave.current = save;
-    saveTimer.current = setTimeout(save, 400);
+    saveTimer.current = setTimeout(save, 800);
     return () => clearTimeout(saveTimer.current);
-  }, [state, isDbLoading, folderStatus, folder]);
+  }, [state, isDbLoading, authStatus]);
   const saveWeeklyPlan = useCallback((weekKey, day, period, subject, content) => {
     dispatch({
       type: 'SET_WEEKLY_PLAN',
@@ -1076,22 +936,23 @@ function AppProvider({
     login: loginFunc,
     logout: logoutFunc,
     publishStatus,
-    changeFolder: connectFolder,
-    folderName: folder?.name,
+    signOut,
+    userEmail,
+    importDbJson,
     isDbLoading,
     getWeekStart,
     toISODate
   };
-  if (folderStatus === 'loading') {
+  if (authStatus === 'loading') {
     return /*#__PURE__*/React.createElement("div", {
       className: "folder-gate"
     }, /*#__PURE__*/React.createElement("p", null, "\uBD88\uB7EC\uC624\uB294 \uC911..."));
   }
-  if (folderStatus !== 'connected') {
-    return /*#__PURE__*/React.createElement(FolderGate, {
-      status: folderStatus,
-      onConnect: connectFolder,
-      onReconnect: reconnect
+  if (authStatus !== 'connected') {
+    return /*#__PURE__*/React.createElement(LoginGate, {
+      status: authStatus,
+      error: authError,
+      onSignIn: signIn
     });
   }
   return /*#__PURE__*/React.createElement(AppContext.Provider, {
@@ -1103,10 +964,10 @@ function useApp() {
   if (!ctx) throw new Error('useApp must be used within AppProvider');
   return ctx;
 }
-function FolderGate({
+function LoginGate({
   status,
-  onConnect,
-  onReconnect
+  error,
+  onSignIn
 }) {
   return /*#__PURE__*/React.createElement("div", {
     className: "folder-gate"
@@ -1114,21 +975,13 @@ function FolderGate({
     className: "folder-gate-card"
   }, /*#__PURE__*/React.createElement("div", {
     className: "folder-gate-icon"
-  }, "\uD83D\uDCC1"), status === 'needs-reconnect' ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("h2", null, "\uB370\uC774\uD130 \uD3F4\uB354 \uC811\uADFC\uC774 \uB04A\uACBC\uC2B5\uB2C8\uB2E4"), /*#__PURE__*/React.createElement("p", null, "\uBE0C\uB77C\uC6B0\uC800\uB97C \uC0C8\uB85C \uC2DC\uC791\uD558\uBA74 \uBCF4\uC548\uC0C1 \uD3F4\uB354 \uC811\uADFC\uC744 \uB2E4\uC2DC \uD5C8\uC6A9\uD574\uC57C \uD569\uB2C8\uB2E4."), /*#__PURE__*/React.createElement("button", {
+  }, "\uD83C\uDFEB"), status === 'unconfigured' ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("h2", null, "Firebase \uC124\uC815\uC774 \uD544\uC694\uD574\uC694"), /*#__PURE__*/React.createElement("p", null, /*#__PURE__*/React.createElement("code", null, "firebase-config.js"), " \uD30C\uC77C\uC5D0 \uB0B4 Firebase \uC6F9 \uC571 \uC124\uC815\uAC12\uC744 \uBD99\uC5EC \uB123\uACE0 \uC0C8\uB85C\uACE0\uCE68\uD574 \uC8FC\uC138\uC694.")) : status === 'error' ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("h2", null, "\uB370\uC774\uD130\uB97C \uBD88\uB7EC\uC624\uC9C0 \uBABB\uD588\uC5B4\uC694"), /*#__PURE__*/React.createElement("p", null, error), /*#__PURE__*/React.createElement("button", {
     className: "btn btn-primary btn-lg",
-    onClick: onReconnect
-  }, "\uD3F4\uB354 \uB2E4\uC2DC \uC5F0\uACB0\uD558\uAE30"), /*#__PURE__*/React.createElement("p", {
-    className: "folder-gate-note"
-  }, "\uD3F4\uB354\uB97C \uB2E4\uB978 \uACF3\uC73C\uB85C \uC62E\uACBC\uB2E4\uBA74 ", /*#__PURE__*/React.createElement("button", {
-    type: "button",
-    className: "btn btn-secondary",
-    onClick: onConnect
-  }, "\uB2E4\uB978 \uD3F4\uB354 \uC120\uD0DD"))) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("h2", null, "\uD559\uAE09 \uB370\uC774\uD130\uB97C \uC800\uC7A5\uD560 \uD3F4\uB354\uB97C \uC120\uD0DD\uD574\uC8FC\uC138\uC694"), /*#__PURE__*/React.createElement("p", null, "\uC120\uD0DD\uD55C \uD3F4\uB354 \uC548\uC5D0 db.json \uD30C\uC77C\uB85C \uBAA8\uB4E0 \uB370\uC774\uD130\uAC00 \uC800\uC7A5\uB429\uB2C8\uB2E4. \uD55C \uBC88\uB9CC \uC120\uD0DD\uD558\uBA74 \uB429\uB2C8\uB2E4."), /*#__PURE__*/React.createElement("button", {
+    onClick: onSignIn
+  }, "\uB2E4\uB978 \uACC4\uC815\uC73C\uB85C \uB85C\uADF8\uC778")) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("h2", null, "\uD559\uAE09 \uB300\uC2DC\uBCF4\uB4DC"), /*#__PURE__*/React.createElement("p", null, "\uC120\uC0DD\uB2D8 \uAD6C\uAE00 \uACC4\uC815\uC73C\uB85C \uB85C\uADF8\uC778\uD558\uC138\uC694. \uD559\uAE09 \uB370\uC774\uD130\uB294 \uB0B4 Firebase\uC5D0\uB9CC \uC800\uC7A5\uB3FC\uC694."), /*#__PURE__*/React.createElement("button", {
     className: "btn btn-primary btn-lg",
-    onClick: onConnect
-  }, "\uD3F4\uB354 \uC120\uD0DD\uD558\uAE30"), /*#__PURE__*/React.createElement("p", {
-    className: "folder-gate-note"
-  }, "\u26A0\uFE0F \uD06C\uB86C \uB610\uB294 \uC5E3\uC9C0 \uBE0C\uB77C\uC6B0\uC800\uC5D0\uC11C\uB9CC \uC9C0\uC6D0\uB429\uB2C8\uB2E4."))));
+    onClick: onSignIn
+  }, "\uAD6C\uAE00\uB85C \uB85C\uADF8\uC778"))));
 }
 
 /* ===================================================================
@@ -1431,10 +1284,219 @@ function Thermometer({
 }
 
 /* ===================================================================
+   SchoolSetupModal — 학교·학급·교사 이름 (처음 실행 때 자동으로 뜸, 설정에서 다시 열 수 있음)
+   =================================================================== */
+function SchoolSetupModal({
+  onClose
+}) {
+  const {
+    state,
+    updateSettings,
+    showToast
+  } = useApp();
+  const s = state.settings;
+  const [schoolName, setSchoolName] = useState(s.schoolName || '');
+  const [grade, setGrade] = useState(s.grade || '');
+  const [classNo, setClassNo] = useState(s.classNo || '');
+  const [teacherName, setTeacherName] = useState(s.teacherName || '');
+  const [codes, setCodes] = useState({
+    atpt: s.neisAtpt || '',
+    schul: s.neisSchul || ''
+  });
+  const [results, setResults] = useState(null);
+  const [searching, setSearching] = useState(false);
+
+  // 학교 이름을 입력하면 NEIS에서 자동으로 찾아 급식·학사일정 코드를 연결 (이름이 정확히 같거나 후보가 하나뿐이면 바로 연결)
+  useEffect(() => {
+    const q = schoolName.trim();
+    if (codes.schul || q.length < 2) {
+      setResults(null);
+      return;
+    }
+    let alive = true;
+    const t = setTimeout(async () => {
+      setSearching(true);
+      try {
+        const list = await window.NeisApi.findSchool(q);
+        if (!alive) return;
+        const hit = list.find(r => r.name === q) || (list.length === 1 ? list[0] : null);
+        if (hit) {
+          setSchoolName(hit.name);
+          setCodes({
+            atpt: hit.atpt,
+            schul: hit.schul
+          });
+          setResults(null);
+        } else setResults(list);
+      } catch {
+        if (alive) setResults(null);
+      }
+      if (alive) setSearching(false);
+    }, 600);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
+  }, [schoolName, codes.schul]);
+  const pick = r => {
+    setSchoolName(r.name);
+    setCodes({
+      atpt: r.atpt,
+      schul: r.schul
+    });
+    setResults(null);
+  };
+  const save = () => {
+    if (!schoolName.trim() || !teacherName.trim()) {
+      showToast('학교 이름과 교사 이름을 입력해 주세요.', 'error');
+      return;
+    }
+    updateSettings({
+      ...s,
+      schoolName: schoolName.trim(),
+      grade: grade.trim(),
+      classNo: classNo.trim(),
+      teacherName: teacherName.trim(),
+      neisAtpt: codes.atpt,
+      neisSchul: codes.schul
+    });
+    showToast('학교 정보가 저장되었습니다.', 'success');
+    onClose();
+  };
+  const row = {
+    display: 'flex',
+    gap: '0.5rem'
+  };
+  return /*#__PURE__*/React.createElement("div", _extends({
+    className: "modal-overlay"
+  }, overlayClose(onClose)), /*#__PURE__*/React.createElement("div", {
+    className: "modal-content",
+    onClick: e => e.stopPropagation(),
+    style: {
+      maxWidth: '420px'
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "modal-header"
+  }, /*#__PURE__*/React.createElement("h3", null, "\uD83C\uDFEB \uD559\uAD50 \uC815\uBCF4"), /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    className: "close-btn",
+    "aria-label": "\uB2EB\uAE30",
+    onClick: onClose
+  }, "\xD7")), /*#__PURE__*/React.createElement("div", {
+    className: "modal-body",
+    style: {
+      display: 'flex',
+      flexDirection: 'column',
+      gap: '0.9rem'
+    }
+  }, /*#__PURE__*/React.createElement("p", {
+    style: {
+      fontSize: '0.85rem',
+      color: 'var(--text-secondary)',
+      margin: 0
+    }
+  }, "\uD654\uBA74 \uC704\uCABD\uACFC \uD559\uC0DD \uD654\uBA74\uC5D0 \uD45C\uC2DC\uB3FC\uC694. \uB098\uC911\uC5D0 \uC124\uC815(\u2699\uFE0F)\uC5D0\uC11C \uBC14\uAFC0 \uC218 \uC788\uC5B4\uC694."), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
+    htmlFor: "sch-name",
+    style: {
+      display: 'block',
+      marginBottom: '0.4rem',
+      fontSize: '0.9rem'
+    }
+  }, "\uD559\uAD50 \uC774\uB984"), /*#__PURE__*/React.createElement("input", {
+    id: "sch-name",
+    className: "form-input",
+    placeholder: "\uC608: \uD589\uBCF5\uCD08\uB4F1\uD559\uAD50",
+    value: schoolName,
+    onChange: e => {
+      setSchoolName(e.target.value);
+      setCodes({
+        atpt: '',
+        schul: ''
+      });
+    },
+    autoFocus: true
+  }), codes.schul && /*#__PURE__*/React.createElement("small", {
+    style: {
+      color: 'var(--text-secondary)'
+    }
+  }, "\u2713 \uAE09\uC2DD\xB7\uD559\uC0AC\uC77C\uC815 \uC790\uB3D9 \uC5F0\uACB0\uB428"), !codes.schul && searching && /*#__PURE__*/React.createElement("small", {
+    style: {
+      color: 'var(--text-secondary)'
+    }
+  }, "\uD559\uAD50\uB97C \uCC3E\uB294 \uC911\u2026"), results && (results.length === 0 ? /*#__PURE__*/React.createElement("small", {
+    style: {
+      color: 'var(--text-secondary)'
+    }
+  }, "\uD559\uAD50\uB97C \uCC3E\uC9C0 \uBABB\uD588\uC5B4\uC694. \uC815\uD655\uD55C \uD559\uAD50 \uC774\uB984(\uC608: \u25CB\u25CB\uCD08\uB4F1\uD559\uAD50)\uC744 \uC785\uB825\uD574 \uC8FC\uC138\uC694.") : /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: 'flex',
+      flexDirection: 'column',
+      gap: '0.25rem',
+      marginTop: '0.4rem',
+      maxHeight: '160px',
+      overflowY: 'auto'
+    }
+  }, results.map(r => /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    key: r.schul,
+    className: "btn",
+    style: {
+      textAlign: 'left'
+    },
+    onClick: () => pick(r)
+  }, r.name, /*#__PURE__*/React.createElement("small", {
+    style: {
+      display: 'block',
+      opacity: 0.7
+    }
+  }, r.addr)))))), /*#__PURE__*/React.createElement("div", {
+    style: row
+  }, /*#__PURE__*/React.createElement("input", {
+    className: "form-input",
+    "aria-label": "\uD559\uB144",
+    placeholder: "\uD559\uB144 (\uC608: 4)",
+    inputMode: "numeric",
+    value: grade,
+    onChange: e => setGrade(e.target.value)
+  }), /*#__PURE__*/React.createElement("input", {
+    className: "form-input",
+    "aria-label": "\uBC18",
+    placeholder: "\uBC18 (\uC608: 2)",
+    inputMode: "numeric",
+    value: classNo,
+    onChange: e => setClassNo(e.target.value)
+  })), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
+    htmlFor: "sch-teacher",
+    style: {
+      display: 'block',
+      marginBottom: '0.4rem',
+      fontSize: '0.9rem'
+    }
+  }, "\uAD50\uC0AC \uC774\uB984"), /*#__PURE__*/React.createElement("input", {
+    id: "sch-teacher",
+    className: "form-input",
+    placeholder: "\uC608: \uD64D\uAE38\uB3D9",
+    value: teacherName,
+    onChange: e => setTeacherName(e.target.value),
+    onKeyDown: e => e.key === 'Enter' && save()
+  }))), /*#__PURE__*/React.createElement("div", {
+    className: "modal-footer"
+  }, /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    className: "btn btn-primary",
+    style: {
+      width: '100%'
+    },
+    onClick: save
+  }, "\uC800\uC7A5"))));
+}
+
+/* ===================================================================
    AdminSettingsModal (캘린더 ID + Gemini 키)
    =================================================================== */
 function AdminSettingsModal({
-  onClose
+  onClose,
+  onEditSchool
 }) {
   const {
     state,
@@ -1449,17 +1511,13 @@ function AdminSettingsModal({
   const [calendarId3, setCalendarId3] = useState(settings.calendarId3 || '');
   const [geminiApiKey, setGeminiApiKey] = useState(settings.geminiApiKey || '');
   const [googleApiKey, setGoogleApiKey] = useState(settings.googleApiKey || '');
-  const [studentPublishKey, setStudentPublishKey] = useState(settings.studentPublishKey || '');
-  const [studentSiteUrl, setStudentSiteUrl] = useState(settings.studentSiteUrl || '');
   const {
     publishStatus,
-    changeFolder,
-    folderName
+    signOut,
+    userEmail,
+    importDbJson
   } = useApp();
-  const isFile = location.protocol === 'file:';
-  const shareUrl = studentPageUrl({
-    studentSiteUrl
-  });
+  const shareUrl = studentPageUrl();
   const copyShare = () => {
     navigator.clipboard?.writeText(shareUrl).then(() => showToast('학생용 주소를 복사했어요.', 'success'), () => showToast('복사하지 못했어요. 주소를 직접 선택해 복사해 주세요.', 'error'));
   };
@@ -1470,9 +1528,7 @@ function AdminSettingsModal({
       calendarId2,
       calendarId3,
       geminiApiKey,
-      googleApiKey: googleApiKey.trim(),
-      studentPublishKey: studentPublishKey.trim(),
-      studentSiteUrl: studentSiteUrl.trim()
+      googleApiKey: googleApiKey.trim()
     });
     showToast('설정이 저장되었습니다.', 'success');
     onClose();
@@ -1491,18 +1547,32 @@ function AdminSettingsModal({
     className: "settings-modal-body"
   }, /*#__PURE__*/React.createElement("div", {
     className: "settings-form-group"
-  }, /*#__PURE__*/React.createElement("label", null, "\uD83D\uDCC1 \uB370\uC774\uD130 \uD3F4\uB354"), /*#__PURE__*/React.createElement("div", {
+  }, /*#__PURE__*/React.createElement("label", null, "\u2601\uFE0F \uB85C\uADF8\uC778 \uACC4\uC815"), /*#__PURE__*/React.createElement("div", {
     className: "share-link"
-  }, /*#__PURE__*/React.createElement("code", null, folderName || '(연결 안 됨)'), /*#__PURE__*/React.createElement("button", {
+  }, /*#__PURE__*/React.createElement("code", null, userEmail || '(알 수 없음)'), /*#__PURE__*/React.createElement("button", {
     type: "button",
     className: "chip-btn",
     onClick: () => {
       onClose();
-      changeFolder();
+      signOut();
     }
-  }, "\uB2E4\uB978 \uD3F4\uB354 \uC120\uD0DD")), /*#__PURE__*/React.createElement("small", {
+  }, "\uB85C\uADF8\uC544\uC6C3")), /*#__PURE__*/React.createElement("small", {
     className: "settings-help-text"
-  }, "db.json\uC774 \uB4E4\uC5B4 \uC788\uB294 \uD3F4\uB354\uB97C \uACE0\uB974\uC138\uC694. \uBE48 \uD3F4\uB354\uB97C \uACE0\uB974\uBA74 \uC0C8 db.json\uC774 \uB9CC\uB4E4\uC5B4\uC9C0\uACE0, \uC6D0\uB798 \uD3F4\uB354\uC758 \uB370\uC774\uD130\uB294 \uADF8\uB300\uB85C \uB0A8\uC544\uC694.")), /*#__PURE__*/React.createElement("div", {
+  }, "\uB370\uC774\uD130\uB294 \uB0B4 Firebase(Firestore)\uC5D0 \uC800\uC7A5\uB3FC\uC694. \uC608\uC804 \uD3F4\uB354 \uBC84\uC804\uC758 db.json\uC774 \uC788\uB2E4\uBA74 \uD55C \uBC88 \uAC00\uC838\uC62C \uC218 \uC788\uC5B4\uC694."), /*#__PURE__*/React.createElement("input", {
+    type: "file",
+    accept: ".json,application/json",
+    "aria-label": "db.json \uAC00\uC838\uC624\uAE30",
+    style: {
+      marginTop: '6px'
+    },
+    onChange: e => {
+      const f = e.target.files[0];
+      if (f) {
+        importDbJson(f);
+        onClose();
+      }
+    }
+  })), /*#__PURE__*/React.createElement("div", {
     className: "settings-form-group"
   }, /*#__PURE__*/React.createElement("label", null, "\uD83D\uDCC5 \uAD6C\uAE00 \uCE98\uB9B0\uB354 ID 1 (\uD544\uC218)"), /*#__PURE__*/React.createElement("input", {
     type: "text",
@@ -1511,6 +1581,12 @@ function AdminSettingsModal({
     value: calendarId1,
     onChange: e => setCalendarId1(e.target.value)
   })), /*#__PURE__*/React.createElement("div", {
+    className: "settings-form-group"
+  }, /*#__PURE__*/React.createElement("label", null, "\uD83C\uDFEB \uD559\uAD50\xB7\uAD50\uC0AC \uC815\uBCF4"), /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    className: "btn",
+    onClick: onEditSchool
+  }, settings.schoolName ? `${settings.schoolName} · ${settings.teacherName} (수정)` : '입력하기')), /*#__PURE__*/React.createElement("div", {
     className: "settings-form-group"
   }, /*#__PURE__*/React.createElement("label", null, "\uD83D\uDCC5 \uAD6C\uAE00 \uCE98\uB9B0\uB354 ID 2 (\uC120\uD0DD)"), /*#__PURE__*/React.createElement("input", {
     type: "text",
@@ -1538,31 +1614,12 @@ function AdminSettingsModal({
     className: "settings-help-text"
   }, "Google Cloud \uCF58\uC194\uC5D0\uC11C Calendar API\uB97C \uCF1C\uACE0 \uB9CC\uB4E0 API \uD0A4\uB97C \uB123\uC73C\uBA74, \uC704 \uB2EC\uB825\uB4E4\uC758 \uC77C\uC815\uC774 \uC8FC\uAC04 \uC77C\uC815 \uD45C\uC758 \uD574\uB2F9 \uAD50\uC2DC\uC5D0 \uD568\uAED8 \uB098\uC635\uB2C8\uB2E4. \uB2EC\uB825\uC774 \u2018\uACF5\uAC1C\u2019\uB85C \uACF5\uC720\uB418\uC5B4 \uC788\uC5B4\uC57C \uC77D\uC744 \uC218 \uC788\uC5B4\uC694.")), /*#__PURE__*/React.createElement("div", {
     className: "settings-form-group"
-  }, /*#__PURE__*/React.createElement("label", {
-    htmlFor: "student-publish-key"
-  }, "\uD559\uC0DD \uD654\uBA74 \uACF5\uC720 \uD0A4 (QR\uB85C \uD559\uC0DD\uC5D0\uAC8C \uBCF4\uC5EC\uC8FC\uAE30)"), /*#__PURE__*/React.createElement("input", {
-    id: "student-publish-key",
-    type: "password",
-    className: "settings-form-input",
-    placeholder: "Vercel\uC5D0 \uB123\uC740 STUDENT_PUBLISH_KEY \uC640 \uAC19\uC740 \uAC12",
-    value: studentPublishKey,
-    onChange: e => setStudentPublishKey(e.target.value)
-  }), isFile && /*#__PURE__*/React.createElement("input", {
-    "aria-label": "\uBC30\uD3EC \uC8FC\uC18C",
-    type: "url",
-    className: "settings-form-input",
-    style: {
-      marginTop: '6px'
-    },
-    placeholder: "\uBC30\uD3EC \uC8FC\uC18C (\uC608: https://\u2026vercel.app)",
-    value: studentSiteUrl,
-    onChange: e => setStudentSiteUrl(e.target.value)
-  }), /*#__PURE__*/React.createElement("small", {
+  }, /*#__PURE__*/React.createElement("label", null, "\uD559\uC0DD \uD654\uBA74 (QR\uB85C \uD559\uC0DD\uC5D0\uAC8C \uBCF4\uC5EC\uC8FC\uAE30)"), /*#__PURE__*/React.createElement("small", {
     className: "settings-help-text"
-  }, "\uD0A4\uB97C \uB123\uC73C\uBA74 \uC2DC\uAC04\uD45C\xB7\uACF5\uC9C0\xB7D-Day\xB7\uC628\uB3C4\uACC4\xB7\uCE6D\uCC2C \uB7AD\uD0B9\xB7\uBC14\uB85C\uAC00\uAE30\uAC00 \uBC14\uB014 \uB54C\uB9C8\uB2E4 \uD559\uC0DD \uD654\uBA74\uC5D0 \uC790\uB3D9\uC73C\uB85C \uC62C\uB77C\uAC00\uC694. \uC804\uD654\uBC88\uD638\xB7\uC54C\uB808\uB974\uAE30\xB7\uC0DD\uC77C\xB7\uCD9C\uACB0\uC740 \uC62C\uB77C\uAC00\uC9C0 \uC54A\uC544\uC694.", publishStatus?.state === 'ok' && ` · 마지막으로 올림 ${publishStatus.at.toLocaleTimeString('ko-KR', {
+  }, "\uC2DC\uAC04\uD45C\xB7\uACF5\uC9C0\xB7D-Day\xB7\uC628\uB3C4\uACC4\xB7\uCE6D\uCC2C \uB7AD\uD0B9\xB7\uBC14\uB85C\uAC00\uAE30\uAC00 \uBC14\uB014 \uB54C\uB9C8\uB2E4 \uD559\uC0DD \uD654\uBA74\uC5D0 \uC790\uB3D9\uC73C\uB85C \uC62C\uB77C\uAC00\uC694. \uC804\uD654\uBC88\uD638\xB7\uC54C\uB808\uB974\uAE30\xB7\uC0DD\uC77C\xB7\uCD9C\uACB0\uC740 \uC62C\uB77C\uAC00\uC9C0 \uC54A\uC544\uC694.", publishStatus?.state === 'ok' && ` · 마지막으로 올림 ${publishStatus.at.toLocaleTimeString('ko-KR', {
     hour: '2-digit',
     minute: '2-digit'
-  })}`, publishStatus?.state === 'error' && ` · 올리지 못함: ${publishStatus.message}`), shareUrl && /*#__PURE__*/React.createElement("div", {
+  })}`, publishStatus?.state === 'error' && ` · 올리지 못함: ${publishStatus.message}`), /*#__PURE__*/React.createElement("div", {
     className: "share-link"
   }, /*#__PURE__*/React.createElement("code", null, shareUrl), /*#__PURE__*/React.createElement("button", {
     type: "button",
@@ -1578,7 +1635,7 @@ function AdminSettingsModal({
     onChange: e => setGeminiApiKey(e.target.value)
   }), /*#__PURE__*/React.createElement("small", {
     className: "settings-help-text"
-  }, "\uC11C\uBC84\uAC00 \uC5C6\uC5B4\uC11C \uC774 \uD0A4\uB294 \uC120\uD0DD\uD55C \uB370\uC774\uD130 \uD3F4\uB354\uC758 db.json\uC5D0 \uADF8\uB300\uB85C \uC800\uC7A5\uB429\uB2C8\uB2E4. \uC774 \uCEF4\uD4E8\uD130\uB97C \uB2E4\uB978 \uC0AC\uB78C\uACFC \uAC19\uC774 \uC4F4\uB2E4\uBA74 \uC8FC\uC758\uD558\uC138\uC694."))), /*#__PURE__*/React.createElement("div", {
+  }, "\uC774 \uD0A4\uB294 \uB0B4 Firestore(\uC120\uC0DD\uB2D8 \uACC4\uC815\uB9CC \uC77D\uC744 \uC218 \uC788\uC74C)\uC5D0 \uC800\uC7A5\uB3FC\uC694."))), /*#__PURE__*/React.createElement("div", {
     className: "settings-modal-footer"
   }, /*#__PURE__*/React.createElement("button", {
     className: "settings-btn settings-btn-secondary",
@@ -1946,6 +2003,10 @@ function Layout({
     isAdmin,
     settings
   } = state;
+  const schoolLabel = classLabel(settings);
+  const [skipSetup, setSkipSetup] = useState(false);
+  const [showSchool, setShowSchool] = useState(false);
+  window.NeisApi.setSchool(settings.neisAtpt, settings.neisSchul); // 급식 조회가 학교 코드를 알도록 (같은 값이면 무해)
 
   // 메뉴 순서: settings.navOrder(경로 목록) 순서대로, 모르는 메뉴는 뒤에 붙임
   const navItems = useMemo(() => {
@@ -2039,11 +2100,11 @@ function Layout({
     className: "sidebar-logo"
   }, /*#__PURE__*/React.createElement("span", {
     className: "logo-mark"
-  }, "4\xB72"), /*#__PURE__*/React.createElement("div", {
+  }, schoolLabel.mark || '🏫'), /*#__PURE__*/React.createElement("div", {
     className: "logo-text"
-  }, /*#__PURE__*/React.createElement("h1", null, "\uD558\uB0A8\uC911\uC559\uCD08\uB4F1\uD559\uAD50"), /*#__PURE__*/React.createElement("span", {
+  }, /*#__PURE__*/React.createElement("h1", null, schoolLabel.school || '우리 학교'), /*#__PURE__*/React.createElement("span", {
     className: "logo-sub"
-  }, "4\uD559\uB144 2\uBC18 \xB7 \uAE40\uB300\uBD95 \uC120\uC0DD\uB2D8"))), /*#__PURE__*/React.createElement("button", {
+  }, [schoolLabel.klass, schoolLabel.teacher].filter(Boolean).join(' · ') || '학교 정보를 입력해 주세요'))), /*#__PURE__*/React.createElement("button", {
     type: "button",
     className: "sidebar-toggle",
     "aria-label": collapsed ? '메뉴 펼치기' : '메뉴 접기',
@@ -2202,7 +2263,13 @@ function Layout({
     },
     onClick: doLogin
   }, settings.adminPassword ? '로그인' : '설정하고 시작하기')))), showSettings && isAdmin && /*#__PURE__*/React.createElement(AdminSettingsModal, {
-    onClose: () => setShowSettings(false)
+    onClose: () => setShowSettings(false),
+    onEditSchool: () => setShowSchool(true)
+  }), (showSchool || !settings.schoolName && !skipSetup) && /*#__PURE__*/React.createElement(SchoolSetupModal, {
+    onClose: () => {
+      setShowSchool(false);
+      setSkipSetup(true);
+    }
   }));
 }
 
@@ -2620,7 +2687,7 @@ function DashboardPage() {
     })();
     const t = setInterval(() => setNow(new Date()), 30000);
     return () => clearInterval(t);
-  }, []);
+  }, [settings.neisSchul]); // 학교를 바꾸면 급식을 다시 불러옴
   useEffect(() => {
     if (!isAdmin) setEditingLayout(false);
   }, [isAdmin]);
@@ -6327,7 +6394,7 @@ function AppShell() {
 
 /* ===================================================================
    StudentApp — QR로 들어온 학생용 읽기 전용 화면 (?student)
-   폴더 연결 없이 /api/student 에 선생님이 올린 내용만 보여줌. 급식은 NEIS에서 바로 가져옴
+   로그인 없이 Firestore public/snapshot 에 선생님이 올린 내용만 읽어서 보여줌. 급식은 NEIS에서 바로 가져옴
    =================================================================== */
 function StudentApp() {
   const [data, setData] = useState(null);
@@ -6335,32 +6402,25 @@ function StudentApp() {
   const [lunch, setLunch] = useState(undefined);
   const [now, setNow] = useState(() => new Date());
   const hasData = useRef(false);
-  const reload = useRef(() => {});
   const [stuTab, setStuTab] = useState(() => (location.hash || '').slice(1) || 'today');
   useEffect(() => {
     const onHash = () => setStuTab((location.hash || '').slice(1) || 'today');
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
-  // 활동 완료 체크 (교실 서버에서만): 고른 학생, 보낸 체크, 안내 문구
-  const [pick, setPick] = useState(null); // { actId, sid }
-  const [openPast, setOpenPast] = useState(null);
-  const [sentDone, setSentDone] = useState({});
-  const [sending, setSending] = useState(false);
-  const [actMsg, setActMsg] = useState({});
   useEffect(() => {
     let alive = true;
-    const load = reload.current = async () => {
+    const load = async () => {
       try {
-        const res = await fetch(STUDENT_API_PATH, {
-          cache: 'no-store'
-        });
-        if (res.status === 404) {
+        if (!window.Cloud.configured) {
+          if (alive) setProblem('Firebase 설정(firebase-config.js)이 아직 안 되어 있어요.');
+          return;
+        }
+        const j = await window.Cloud.getSnapshot();
+        if (!j) {
           if (alive && !hasData.current) setProblem('아직 선생님이 학생 화면을 올리지 않았어요.');
           return;
         }
-        if (!res.ok) throw new Error(String(res.status));
-        const j = await res.json();
         if (alive) {
           hasData.current = true;
           setData(j);
@@ -6371,9 +6431,6 @@ function StudentApp() {
       }
     };
     load();
-    fetchTodayLunch().then(l => {
-      if (alive) setLunch(l);
-    });
     const t = setInterval(() => {
       load();
       setNow(new Date());
@@ -6383,7 +6440,22 @@ function StudentApp() {
       clearInterval(t);
     };
   }, []);
-  const label = data?.label || CLASS_LABEL;
+
+  // 급식은 선생님이 설정한 학교 코드가 학생 화면 데이터에 실려 온 뒤에 찾음
+  const stuSchul = data?.label?.schul;
+  useEffect(() => {
+    if (!stuSchul) return;
+    let alive = true;
+    window.NeisApi.setSchool(data.label.atpt, stuSchul);
+    fetchTodayLunch().then(l => {
+      if (alive) setLunch(l);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [stuSchul]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const label = data?.label || classLabel();
   const dayName = getDayName(now);
   const nowMin = now.getHours() * 60 + now.getMinutes();
   const weekKey = toISODate(getWeekStart(now));
@@ -6413,187 +6485,6 @@ function StudentApp() {
     const d = new Date(iso);
     return `${d.getMonth() + 1}월 ${d.getDate()}일 ${getDayName(d)}요일`;
   };
-
-  // 투표/설문: 고른 항목, 이 폰에서 낸 표(새로고침해도 기억), 안내 문구
-  const readVoted = () => {
-    try {
-      return JSON.parse(localStorage.getItem('stuVoted') || '{}');
-    } catch {
-      return {};
-    }
-  };
-  const [pollPick, setPollPick] = useState({});
-  const [voted, setVoted] = useState(readVoted);
-  const [pollMsg, setPollMsg] = useState({});
-  const [voting, setVoting] = useState(null);
-  const sendVote = async p => {
-    const option = pollPick[p.id];
-    if (!Number.isInteger(option)) return;
-    setVoting(p.id);
-    setPollMsg(m => ({
-      ...m,
-      [p.id]: ''
-    }));
-    try {
-      const res = await fetch('/api/student/vote', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          pollId: p.id,
-          option
-        })
-      });
-      const err = res.ok ? null : (await res.json().catch(() => ({}))).error;
-      if (res.ok || err === 'already_voted') {
-        const next = {
-          ...readVoted(),
-          [p.id]: res.ok ? option : true
-        };
-        try {
-          localStorage.setItem('stuVoted', JSON.stringify(next));
-        } catch {}
-        setVoted(next);
-        setPollMsg(m => ({
-          ...m,
-          [p.id]: res.ok ? '투표했어요! 친구들 표도 30초마다 새로 반영돼요.' : '이 폰으로는 이미 투표했어요.'
-        }));
-        reload.current();
-      } else if (err === 'poll_closed') {
-        setPollMsg(m => ({
-          ...m,
-          [p.id]: '이 투표는 끝났어요.'
-        }));
-        reload.current();
-      } else throw new Error(err || String(res.status));
-    } catch {
-      setPollMsg(m => ({
-        ...m,
-        [p.id]: '투표를 보내지 못했어요. 잠시 뒤 다시 눌러 주세요.'
-      }));
-    } finally {
-      setVoting(null);
-    }
-  };
-  const act = data?.canCheck ? data.activity : null;
-  const pastActs = data?.canCheck ? (data.activities || []).slice(1) : [];
-  const roster = data?.roster || [];
-  const checker = lunchChecker(roster); // 명단은 교실 서버에서만 와서 Vercel 학생 화면에는 안 나옴
-  const doneOf = a => new Set([...(a?.done || []), ...(a ? Object.keys(sentDone[a.id] || {}) : [])]);
-  const setMsgFor = (id, m) => setActMsg(prev => ({
-    ...prev,
-    [id]: m
-  }));
-  const sendDone = async a => {
-    const picked = pick && pick.actId === a.id ? roster.find(s => s.id === pick.sid) : null;
-    if (!picked) return;
-    setSending(true);
-    setMsgFor(a.id, '');
-    try {
-      const res = await fetch('/api/student/check', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          activityId: a.id,
-          studentId: picked.id
-        })
-      });
-      if (res.status === 409) {
-        setMsgFor(a.id, '선생님이 이 활동을 지웠어요.');
-        setPick(null);
-        reload.current();
-        return;
-      }
-      if (!res.ok) throw new Error(String(res.status));
-      setSentDone(prev => ({
-        ...prev,
-        [a.id]: {
-          ...(prev[a.id] || {}),
-          [picked.id]: true
-        }
-      }));
-      setMsgFor(a.id, `${picked.name} 학생, 완료를 선생님께 보냈어요.`);
-      setPick(null);
-    } catch {
-      setMsgFor(a.id, '보내지 못했어요. 잠시 뒤 다시 눌러 주세요.');
-    } finally {
-      setSending(false);
-    }
-  };
-  // 활동 하나의 완료 체크 화면 (오늘의 활동, 펼친 지난 활동이 함께 씀)
-  const renderActBody = a => {
-    const done = doneOf(a);
-    const pct = roster.length ? Math.round(done.size / roster.length * 100) : 0;
-    const picked = pick && pick.actId === a.id ? roster.find(s => s.id === pick.sid) : null;
-    return /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
-      className: "lrn-track",
-      role: "progressbar",
-      "aria-label": "\uC644\uB8CC\uC728",
-      "aria-valuenow": pct,
-      "aria-valuemin": 0,
-      "aria-valuemax": 100
-    }, /*#__PURE__*/React.createElement("span", {
-      style: {
-        width: `${pct}%`
-      },
-      className: pct === 100 ? 'is-done' : ''
-    })), /*#__PURE__*/React.createElement("p", {
-      className: "lrn-hint"
-    }, "\uD65C\uB3D9\uC744 \uB05D\uB0C8\uC73C\uBA74 ", /*#__PURE__*/React.createElement("strong", null, "\uB0B4 \uC774\uB984"), "\uC744 \uB20C\uB7EC \uC54C\uB824 \uC8FC\uC138\uC694. \uC798\uBABB \uB20C\uB800\uB2E4\uBA74 \uC120\uC0DD\uB2D8\uAED8 \uB9D0\uD574 \uC8FC\uC138\uC694."), picked && /*#__PURE__*/React.createElement("div", {
-      className: "stu-confirm",
-      role: "alertdialog",
-      "aria-labelledby": `stu-confirm-${a.id}`
-    }, /*#__PURE__*/React.createElement("p", {
-      id: `stu-confirm-${a.id}`
-    }, /*#__PURE__*/React.createElement("strong", {
-      className: "num"
-    }, picked.number), "\uBC88 ", /*#__PURE__*/React.createElement("strong", null, picked.name), ", \uD65C\uB3D9\uC744 \uB05D\uB0C8\uB098\uC694?"), /*#__PURE__*/React.createElement("div", {
-      className: "stu-confirm-actions"
-    }, /*#__PURE__*/React.createElement("button", {
-      type: "button",
-      className: "btn btn-secondary",
-      onClick: () => setPick(null),
-      disabled: sending
-    }, "\uC544\uB2C8\uC5D0\uC694"), /*#__PURE__*/React.createElement("button", {
-      type: "button",
-      className: "btn btn-primary",
-      onClick: () => sendDone(a),
-      disabled: sending
-    }, sending ? '보내는 중…' : '네, 끝냈어요'))), actMsg[a.id] && /*#__PURE__*/React.createElement("p", {
-      className: "stu-act-msg",
-      role: "status"
-    }, actMsg[a.id]), /*#__PURE__*/React.createElement("ul", {
-      className: "lrn-grid stu-act-grid"
-    }, roster.map(s => {
-      const isDone = done.has(s.id);
-      const isPicked = pick && pick.actId === a.id && pick.sid === s.id;
-      return /*#__PURE__*/React.createElement("li", {
-        key: s.id
-      }, /*#__PURE__*/React.createElement("button", {
-        type: "button",
-        "aria-pressed": isDone,
-        disabled: isDone,
-        className: `lrn-student ${isDone ? 'is-done' : ''} ${isPicked ? 'is-picked' : ''}`,
-        onClick: () => {
-          setMsgFor(a.id, '');
-          setPick({
-            actId: a.id,
-            sid: s.id
-          });
-        }
-      }, /*#__PURE__*/React.createElement("span", {
-        className: "att-box"
-      }), /*#__PURE__*/React.createElement("span", {
-        className: "att-no num"
-      }, s.number), /*#__PURE__*/React.createElement("span", {
-        className: "lrn-name"
-      }, s.name)));
-    })));
-  };
-  const doneSet = doneOf(act);
   const ddayCard = ddays.length > 0 ? /*#__PURE__*/React.createElement("section", {
     className: "wcard",
     "aria-label": "\uB2E4\uAC00\uC624\uB294 \uB0A0"
@@ -6627,9 +6518,8 @@ function StudentApp() {
     icon: 'calendar'
   }, {
     key: 'act',
-    label: '활동',
-    icon: 'learning',
-    badge: (act && act.done.length < roster.length ? 1 : 0) + (data?.polls || []).filter(p => !p.myVote && voted[p.id] === undefined).length
+    label: '투표',
+    icon: 'learning'
   }, {
     key: 'notice',
     label: '공지',
@@ -6651,16 +6541,16 @@ function StudentApp() {
     } catch {}
     window.scrollTo(0, 0);
   };
-  const hasAct = !!act || (data?.polls?.length || 0) > 0;
+  const hasPolls = (data?.polls?.length || 0) > 0;
   return /*#__PURE__*/React.createElement("div", {
     className: "stu has-tabs"
   }, /*#__PURE__*/React.createElement("header", {
     className: "stu-top"
   }, /*#__PURE__*/React.createElement("span", {
     className: "logo-mark"
-  }, "4\xB72"), /*#__PURE__*/React.createElement("div", {
+  }, label.mark || '🏫'), /*#__PURE__*/React.createElement("div", {
     className: "stu-who"
-  }, /*#__PURE__*/React.createElement("strong", null, label.school), /*#__PURE__*/React.createElement("span", null, label.klass, " \xB7 ", label.teacher))), /*#__PURE__*/React.createElement("div", {
+  }, /*#__PURE__*/React.createElement("strong", null, label.school), /*#__PURE__*/React.createElement("span", null, [label.klass, label.teacher].filter(Boolean).join(' · ')))), /*#__PURE__*/React.createElement("div", {
     className: "stu-hero"
   }, /*#__PURE__*/React.createElement(WeatherStrip, {
     today: now
@@ -6682,85 +6572,8 @@ function StudentApp() {
   }, /*#__PURE__*/React.createElement(Icon, {
     name: t.icon,
     size: 22
-  }), /*#__PURE__*/React.createElement("span", null, t.label), t.badge > 0 && /*#__PURE__*/React.createElement("span", {
-    className: "stu-tab-dot",
-    "aria-label": "\uC0C8 \uD65C\uB3D9\uC774\uB098 \uD22C\uD45C\uAC00 \uC788\uC5B4\uC694"
-  })))), tab === 'act' && act && /*#__PURE__*/React.createElement("section", {
-    className: "wcard stu-act",
-    "aria-label": "\uC624\uB298\uC758 \uD65C\uB3D9"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "wcard-head"
-  }, /*#__PURE__*/React.createElement("h2", {
-    className: "wcard-title"
-  }, "\uC624\uB298\uC758 \uD65C\uB3D9"), /*#__PURE__*/React.createElement("span", {
-    className: "wcard-meta"
-  }, /*#__PURE__*/React.createElement("strong", {
-    className: "num lrn-done"
-  }, doneSet.size), " / ", /*#__PURE__*/React.createElement("span", {
-    className: "num"
-  }, roster.length), "\uBA85 \uC644\uB8CC")), /*#__PURE__*/React.createElement("div", {
-    className: "wcard-body"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "stu-act-title"
-  }, /*#__PURE__*/React.createElement("span", {
-    className: `lrn-type ${typeClass(act.type)}`
-  }, act.type), /*#__PURE__*/React.createElement("strong", null, act.title)), renderActBody(act))), tab === 'act' && pastActs.length > 0 && /*#__PURE__*/React.createElement("section", {
-    className: "wcard stu-past",
-    "aria-label": "\uC9C0\uB09C \uD65C\uB3D9"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "wcard-head"
-  }, /*#__PURE__*/React.createElement("h2", {
-    className: "wcard-title"
-  }, "\uC9C0\uB09C \uD65C\uB3D9"), /*#__PURE__*/React.createElement("span", {
-    className: "wcard-meta"
-  }, /*#__PURE__*/React.createElement("span", {
-    className: "num"
-  }, pastActs.length), "\uAC1C")), /*#__PURE__*/React.createElement("div", {
-    className: "wcard-body"
-  }, /*#__PURE__*/React.createElement("ul", {
-    className: "stu-past-list"
-  }, pastActs.map(a => {
-    const done = doneOf(a);
-    const pct = roster.length ? Math.round(done.size / roster.length * 100) : 0;
-    const isOpen = openPast === a.id;
-    return /*#__PURE__*/React.createElement("li", {
-      key: a.id,
-      className: `stu-past-item ${isOpen ? 'is-open' : ''}`
-    }, /*#__PURE__*/React.createElement("button", {
-      type: "button",
-      className: "stu-past-row",
-      "aria-expanded": isOpen,
-      onClick: () => {
-        setPick(null);
-        setOpenPast(isOpen ? null : a.id);
-      }
-    }, /*#__PURE__*/React.createElement("span", {
-      className: `lrn-type ${typeClass(a.type)}`
-    }, a.type), /*#__PURE__*/React.createElement("span", {
-      className: "stu-past-text"
-    }, /*#__PURE__*/React.createElement("strong", null, a.title), /*#__PURE__*/React.createElement("span", {
-      className: "num"
-    }, a.date ? a.date.slice(5).replace('-', '/') : '', " \xB7 ", done.size, "/", roster.length, "\uBA85 \uC644\uB8CC")), /*#__PURE__*/React.createElement("span", {
-      className: "stu-past-bar"
-    }, /*#__PURE__*/React.createElement("span", {
-      style: {
-        width: `${pct}%`
-      },
-      className: pct === 100 ? 'is-done' : ''
-    })), /*#__PURE__*/React.createElement("span", {
-      className: "stu-past-chev",
-      "aria-hidden": "true"
-    }, /*#__PURE__*/React.createElement(Icon, {
-      name: "chevron",
-      size: 16
-    }))), isOpen && /*#__PURE__*/React.createElement("div", {
-      className: "stu-past-body"
-    }, renderActBody(a)));
-  })))), tab === 'act' && data?.polls?.length > 0 && data.polls.map(p => {
+  }), /*#__PURE__*/React.createElement("span", null, t.label)))), tab === 'act' && data?.polls?.length > 0 && data.polls.map(p => {
     const total = p.votes.reduce((a, b) => a + b, 0);
-    const done = p.myVote || voted[p.id] !== undefined;
-    const canVote = data.canCheck && !done;
-    const mine = Number.isInteger(voted[p.id]) ? voted[p.id] : null;
     return /*#__PURE__*/React.createElement("section", {
       key: p.id,
       className: "wcard stu-poll",
@@ -6777,38 +6590,15 @@ function StudentApp() {
       className: "wcard-body"
     }, /*#__PURE__*/React.createElement("p", {
       className: "stu-poll-q"
-    }, p.question), canVote ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
-      className: "stu-poll-opts",
-      role: "radiogroup",
-      "aria-label": p.question
-    }, p.options.map((o, i) => /*#__PURE__*/React.createElement("button", {
-      key: i,
-      type: "button",
-      role: "radio",
-      "aria-checked": pollPick[p.id] === i,
-      className: `stu-poll-opt ${pollPick[p.id] === i ? 'is-picked' : ''}`,
-      onClick: () => setPollPick(m => ({
-        ...m,
-        [p.id]: i
-      }))
-    }, /*#__PURE__*/React.createElement("span", {
-      className: "stu-poll-dot",
-      "aria-hidden": "true"
-    }), o))), /*#__PURE__*/React.createElement("button", {
-      type: "button",
-      className: "btn btn-primary stu-poll-send",
-      disabled: !Number.isInteger(pollPick[p.id]) || voting === p.id,
-      onClick: () => sendVote(p)
-    }, voting === p.id ? '보내는 중…' : '투표하기')) : /*#__PURE__*/React.createElement("ul", {
+    }, p.question), /*#__PURE__*/React.createElement("ul", {
       className: "stu-poll-results"
     }, p.options.map((o, i) => {
       const pct = total ? Math.round(p.votes[i] / total * 100) : 0;
       return /*#__PURE__*/React.createElement("li", {
-        key: i,
-        className: mine === i ? 'is-mine' : ''
+        key: i
       }, /*#__PURE__*/React.createElement("span", {
         className: "stu-poll-label"
-      }, o, mine === i && /*#__PURE__*/React.createElement("em", null, " \xB7 \uB0B4 \uC120\uD0DD")), /*#__PURE__*/React.createElement("span", {
+      }, o), /*#__PURE__*/React.createElement("span", {
         className: "stu-poll-num num"
       }, p.votes[i], "\uD45C"), /*#__PURE__*/React.createElement("span", {
         className: "stu-poll-bar"
@@ -6817,15 +6607,10 @@ function StudentApp() {
           width: `${pct}%`
         }
       })));
-    })), !data.canCheck && !done && /*#__PURE__*/React.createElement("p", {
-      className: "lrn-hint"
-    }, "\uD22C\uD45C\uB294 \uAD50\uC2E4 Wi-Fi\uC5D0\uC11C \uD560 \uC218 \uC788\uC5B4\uC694."), pollMsg[p.id] && /*#__PURE__*/React.createElement("p", {
-      className: "stu-act-msg",
-      role: "status"
-    }, pollMsg[p.id])));
-  }), tab === 'act' && data && !hasAct && /*#__PURE__*/React.createElement("div", {
+    }))));
+  }), tab === 'act' && data && !hasPolls && /*#__PURE__*/React.createElement("div", {
     className: "stu-msg"
-  }, "\uC9C0\uAE08\uC740 \uD560 \uD65C\uB3D9\uC774\uB098 \uD22C\uD45C\uAC00 \uC5C6\uC5B4\uC694."), tab === 'today' && data && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("section", {
+  }, "\uC9C0\uAE08\uC740 \uC9C4\uD589 \uC911\uC778 \uD22C\uD45C\uAC00 \uC5C6\uC5B4\uC694."), tab === 'today' && data && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("section", {
     className: "wcard",
     "aria-label": "\uC624\uB298\uC758 \uC2DC\uAC04\uD45C"
   }, /*#__PURE__*/React.createElement("div", {
@@ -6858,9 +6643,7 @@ function StudentApp() {
     className: "wcard-head"
   }, /*#__PURE__*/React.createElement("h2", {
     className: "wcard-title"
-  }, "\uC624\uB298\uC758 \uAE09\uC2DD"), checker && /*#__PURE__*/React.createElement("span", {
-    className: "lunch-check"
-  }, "\uAE09\uC2DD \uAC80\uC0AC: ", /*#__PURE__*/React.createElement("strong", null, checker.name)), lunch?.calories && /*#__PURE__*/React.createElement("span", {
+  }, "\uC624\uB298\uC758 \uAE09\uC2DD"), lunch?.calories && /*#__PURE__*/React.createElement("span", {
     className: "wcard-meta num"
   }, lunch.calories)), /*#__PURE__*/React.createElement("div", {
     className: "wcard-body"
